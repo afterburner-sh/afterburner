@@ -16,7 +16,10 @@
 use crate::crypto_host::{DigestState, HmacState};
 use afterburner_core::{AfterburnerError, Result};
 use kovan_map::HopscotchMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// Maximum live streaming hash/HMAC handles per runtime store.
+const MAX_HASH_HANDLES: usize = 1024;
 
 /// One handle slot. A handle is either a plain digest (SHA-2 family,
 /// MD5) or a keyed HMAC. `update` and `finalize` dispatch to whichever.
@@ -30,6 +33,7 @@ pub enum HashHandleKind {
 pub struct HashHandleStore {
     states: HopscotchMap<u64, HashHandleKind>,
     next_id: AtomicU64,
+    open_count: AtomicUsize,
 }
 
 impl HashHandleStore {
@@ -37,10 +41,22 @@ impl HashHandleStore {
         Self::default()
     }
 
+    fn reserve_slot(&self) -> Result<()> {
+        let prev = self.open_count.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_HASH_HANDLES {
+            self.open_count.fetch_sub(1, Ordering::AcqRel);
+            return Err(AfterburnerError::Host(format!(
+                "crypto.createHash: max live handles ({MAX_HASH_HANDLES}) exceeded"
+            )));
+        }
+        Ok(())
+    }
+
     /// Open a plain-digest handle. `algorithm` is a hash name
     /// (`sha256`, `sha384`, `sha512`, `md5`).
     pub fn open_digest(&self, algorithm: &str) -> Result<u64> {
         let state = DigestState::new(algorithm)?;
+        self.reserve_slot()?;
         let id = self.alloc_id();
         self.states.insert(id, HashHandleKind::Digest(state));
         Ok(id)
@@ -50,6 +66,7 @@ impl HashHandleStore {
     /// the HMAC key bytes.
     pub fn open_hmac(&self, algorithm: &str, key: &[u8]) -> Result<u64> {
         let state = HmacState::new(algorithm, key)?;
+        self.reserve_slot()?;
         let id = self.alloc_id();
         self.states.insert(id, HashHandleKind::Hmac(state));
         Ok(id)
@@ -76,6 +93,7 @@ impl HashHandleStore {
             .states
             .remove(&handle)
             .ok_or_else(|| AfterburnerError::Host(format!("hash handle {handle} not found")))?;
+        self.open_count.fetch_sub(1, Ordering::AcqRel);
         Ok(match kind {
             HashHandleKind::Digest(d) => d.finalize_bytes(),
             HashHandleKind::Hmac(h) => h.finalize_bytes(),

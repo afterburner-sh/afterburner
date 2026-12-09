@@ -38,7 +38,8 @@
 //! `DaemonDgram` so polyfill calls cleanly error in non-daemon mode.
 
 use crate::daemon_net::spawn_abortable;
-use afterburner_core::{Manifold, NetAccess};
+use crate::daemon_net_gate::{listen_port_allowed, net_outbound_allowed};
+use afterburner_core::Manifold;
 use kovan_channel::flavors::bounded::{
     Receiver as BoundedRx, Sender as BoundedTx, channel as bounded_channel,
 };
@@ -176,8 +177,10 @@ impl DaemonDgram {
     /// Returns the new `socket_id` (≥1) on success or one of [`errors`]
     /// on Manifold rejection / bind failure.
     pub fn bind(self: &Arc<Self>, host: &str, port: u16, last_error: &mut String) -> i32 {
-        if !udp_allowed(&self.manifold) {
-            *last_error = "dgram.bind: not granted by manifold".into();
+        if !listen_port_allowed(&self.manifold.listen, port) {
+            *last_error = format!(
+                "permission denied: dgram.bind on port {port} is not granted by the manifold"
+            );
             return errors::E_PERMISSION;
         }
         if host.is_empty() {
@@ -305,8 +308,8 @@ impl DaemonDgram {
         payload: &[u8],
         last_error: &mut String,
     ) -> i32 {
-        if !udp_allowed(&self.manifold) {
-            *last_error = "dgram.send: not granted by manifold".into();
+        if !net_outbound_allowed(&self.manifold, host, port) {
+            *last_error = format!("dgram.send: not granted by manifold (host {host}:{port})");
             return errors::E_PERMISSION;
         }
         let Some(handle) = self.sockets.get(&socket_id) else {
@@ -368,10 +371,6 @@ impl DaemonDgram {
         self.alive.fetch_sub(1, Ordering::Release);
         self.events_tx.send(DgramEvent::Close { socket_id });
     }
-}
-
-fn udp_allowed(m: &Manifold) -> bool {
-    matches!(m.net, NetAccess::OutboundFull(_))
 }
 
 fn io_error_code(e: &std::io::Error) -> &'static str {

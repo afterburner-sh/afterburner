@@ -3,8 +3,20 @@
 // Licensed under the Business Source License 1.1.
 // Change Date: 10 years after this version's release. Change License: Apache-2.0.
 
-//! `os.*` host functions. Trivial wrappers over `std::env`; no Manifold
-//! gating (these leak very little about the host).
+//! `os.*` host functions. Platform and architecture stay unrestricted;
+//! environment-derived values (`home_dir`, `tmpdir`, `hostname`) consult
+//! `Manifold::env` via `*_for` and return fixed sealed fallbacks when host
+//! env access is not granted.
+
+use afterburner_core::EnvAccess;
+
+fn env_allows(env: &EnvAccess, key: &str) -> bool {
+    match env {
+        EnvAccess::None => false,
+        EnvAccess::AllowList(keys) => keys.iter().any(|k| k == key),
+        EnvAccess::Full => true,
+    }
+}
 
 pub fn platform() -> &'static str {
     std::env::consts::OS
@@ -15,13 +27,40 @@ pub fn arch() -> &'static str {
 }
 
 pub fn hostname() -> String {
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "afterburner".into())
+    hostname_for(&EnvAccess::Full)
+}
+
+pub fn hostname_for(env: &EnvAccess) -> String {
+    if env_allows(env, "HOSTNAME")
+        && let Ok(v) = std::env::var("HOSTNAME")
+    {
+        return v;
+    }
+    if env_allows(env, "COMPUTERNAME")
+        && let Ok(v) = std::env::var("COMPUTERNAME")
+    {
+        return v;
+    }
+    "afterburner".into()
 }
 
 pub fn tmpdir() -> String {
-    std::env::temp_dir().to_string_lossy().into_owned()
+    tmpdir_for(&EnvAccess::Full)
+}
+
+pub fn tmpdir_for(env: &EnvAccess) -> String {
+    if matches!(env, EnvAccess::Full) {
+        return std::env::temp_dir().to_string_lossy().into_owned();
+    }
+    for key in ["TMPDIR", "TEMP", "TMP"] {
+        if env_allows(env, key)
+            && let Ok(v) = std::env::var(key)
+            && !v.is_empty()
+        {
+            return v;
+        }
+    }
+    "/tmp".into()
 }
 
 pub fn cpus() -> usize {
@@ -41,9 +80,23 @@ pub fn free_mem() -> u64 {
 }
 
 pub fn home_dir() -> String {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_default()
+    home_dir_for(&EnvAccess::Full)
+}
+
+pub fn home_dir_for(env: &EnvAccess) -> String {
+    if env_allows(env, "HOME")
+        && let Ok(v) = std::env::var("HOME")
+        && !v.is_empty()
+    {
+        return v;
+    }
+    if env_allows(env, "USERPROFILE")
+        && let Ok(v) = std::env::var("USERPROFILE")
+        && !v.is_empty()
+    {
+        return v;
+    }
+    "/".into()
 }
 
 pub fn uptime() -> u64 {

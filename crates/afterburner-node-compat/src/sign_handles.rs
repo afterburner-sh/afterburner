@@ -17,12 +17,16 @@
 use crate::crypto_host::DigestState;
 use afterburner_core::{AfterburnerError, Result};
 use kovan_map::HopscotchMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// Maximum live streaming sign/verify handles per runtime store.
+const MAX_SIGN_HANDLES: usize = 1024;
 
 #[derive(Default)]
 pub struct SignHandleStore {
     states: HopscotchMap<u64, DigestState>,
     next_id: AtomicU64,
+    open_count: AtomicUsize,
 }
 
 impl SignHandleStore {
@@ -32,6 +36,13 @@ impl SignHandleStore {
 
     pub fn open(&self, algorithm: &str) -> Result<u64> {
         let state = DigestState::new(algorithm)?;
+        let prev = self.open_count.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_SIGN_HANDLES {
+            self.open_count.fetch_sub(1, Ordering::AcqRel);
+            return Err(AfterburnerError::Host(format!(
+                "crypto.createSign: max live handles ({MAX_SIGN_HANDLES}) exceeded"
+            )));
+        }
         // Start ids at 1 so `0` is reserved as "invalid" - the JS glue
         // can check the return value cheaply.
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -53,8 +64,11 @@ impl SignHandleStore {
     /// one-shot finalization. Subsequent calls on the same handle
     /// fail with a clear message.
     pub fn take(&self, handle: u64) -> Result<DigestState> {
-        self.states
+        let state = self
+            .states
             .remove(&handle)
-            .ok_or_else(|| AfterburnerError::Host(format!("sign handle {handle} not found")))
+            .ok_or_else(|| AfterburnerError::Host(format!("sign handle {handle} not found")))?;
+        self.open_count.fetch_sub(1, Ordering::AcqRel);
+        Ok(state)
     }
 }

@@ -40,13 +40,10 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
-pub fn request(
-    method: &str,
-    url: &str,
-    headers: &[(String, String)],
-    body: Option<&[u8]>,
-    m: &Manifold,
-) -> Result<HttpResponse> {
+/// Verify that outbound HTTP(S) to `url` is allowed by `m.net`, returning
+/// `(host, port)`. Shared by both the HTTP/1.1 (`ureq`) and HTTP/3 (`quinn`)
+/// outbound paths so both enforce the exact same allow-list grammar.
+pub fn check_outbound_http(method: &str, url: &str, m: &Manifold) -> Result<(String, u16)> {
     let (host, port) = extract_host_port(url).ok_or_else(|| {
         AfterburnerError::Host(format!("http.request: cannot parse host from {url}"))
     })?;
@@ -67,6 +64,18 @@ pub fn request(
             }
         }
     }
+
+    Ok((host, port))
+}
+
+pub fn request(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    m: &Manifold,
+) -> Result<HttpResponse> {
+    let _ = check_outbound_http(method, url, m)?;
 
     let timeout = m
         .http_timeout_ms

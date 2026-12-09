@@ -176,6 +176,7 @@ pub(crate) fn prepare_store(
     // point every thrust/columnar/compile path funnels through, so a
     // single line here covers every one of them.
     store.data_mut().limiter_tripped = limits.limiter_tripped.clone();
+    store.data_mut().memory_bytes = limits.memory_bytes;
     store.limiter(|s| s.limiter());
 
     let fuel = limits.fuel.unwrap_or(u64::MAX);
@@ -184,9 +185,13 @@ pub(crate) fn prepare_store(
         .map_err(|e| AfterburnerError::Engine(format!("set_fuel: {e}")))?;
 
     if let Some(ms) = limits.timeout_ms {
-        let ticks = deadline_ticks(clock, Duration::from_millis(ms), Instant::now());
+        let now = Instant::now();
+        let timeout = Duration::from_millis(ms);
+        store.data_mut().deadline = Some(now + timeout);
+        let ticks = deadline_ticks(clock, timeout, now);
         store.set_epoch_deadline(ticks);
     } else {
+        store.data_mut().deadline = None;
         store.set_epoch_deadline(u64::MAX / 2);
     }
     Ok(store)
@@ -203,9 +208,17 @@ pub(crate) fn instantiate_and_start(
     store: &mut Store<HostState>,
     instance_pre: &InstancePre<HostState>,
 ) -> Result<std::result::Result<(), wasmtime::Error>> {
-    let instance = instance_pre
-        .instantiate(&mut *store)
-        .map_err(|e| AfterburnerError::Engine(format!("plugin instantiate: {e}")))?;
+    let instance = match instance_pre.instantiate(&mut *store) {
+        Ok(i) => i,
+        Err(e) => {
+            if e.downcast_ref::<Trap>().is_some()
+                || e.chain().any(|c| c.downcast_ref::<Trap>().is_some())
+            {
+                return Ok(Err(e));
+            }
+            return Err(AfterburnerError::Engine(format!("plugin instantiate: {e}")));
+        }
+    };
     let start = instance
         .get_typed_func::<(), ()>(&mut *store, "_start")
         .map_err(|e| AfterburnerError::Engine(format!("_start lookup: {e}")))?;
@@ -397,7 +410,7 @@ mod tests {
         // honest delay and still fails a guest that is never stopped.
         const GENEROUS_MS: u64 = 5_000;
 
-        let mut cfg = wasmtime::Config::new();
+        let mut cfg = crate::wasm_engine::base_config();
         cfg.epoch_interruption(true);
         let engine = wasmtime::Engine::new(&cfg).expect("engine");
         let module = wasmtime::Module::new(&engine, SPIN_WASM).expect("module");

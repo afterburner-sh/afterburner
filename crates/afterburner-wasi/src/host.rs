@@ -66,6 +66,14 @@ pub struct HostState {
     /// `HostState` build time). Bounds the stdout capture and the
     /// `host_raw_output` reply alike.
     pub output_ceiling: usize,
+    /// Configured memory cap (`FuelGauge::memory_bytes`), consulted by
+    /// host imports that allocate host-side buffers on the guest's behalf
+    /// (`DaemonSab`, `WasmLoader`, `zlib`, `fs_chunks`, shadows).
+    pub memory_bytes: Option<usize>,
+    /// Wall-clock deadline (`Instant::now() + FuelGauge::timeout_ms`),
+    /// populated by `chamber::prepare_store` so blocking or nested-WASM
+    /// host imports cannot outlive the caller's timeout.
+    pub deadline: Option<Instant>,
     pub limits: StoreLimits,
     /// Mirrors `FuelGauge::limiter_tripped` (set by
     /// `chamber::prepare_store` from the call's `FuelGauge`, the one
@@ -256,6 +264,8 @@ impl HostState {
             stdout,
             stderr,
             output_ceiling,
+            memory_bytes,
+            deadline: None,
             limits,
             limiter_tripped: None,
             manifold,
@@ -284,12 +294,14 @@ impl HostState {
             daemon_http_outbound: None,
             #[cfg(feature = "daemon")]
             daemon_inspector: None,
-            daemon_sab: crate::daemon_sab::DaemonSab::new(),
+            daemon_sab: crate::daemon_sab::DaemonSab::with_max_bytes(memory_bytes),
             #[cfg(feature = "shadow-sqlite3")]
             sqlite3_shadow: Arc::new(
                 afterburner_node_compat::shadows::sqlite3::SqliteShadow::new(),
             ),
-            wasm_loader: Arc::new(crate::wasm_loader::WasmLoader::new()),
+            wasm_loader: Arc::new(crate::wasm_loader::WasmLoader::with_max_memory(
+                memory_bytes,
+            )),
             timers: Vec::new(),
             next_timer_id: 1,
             transpile_hook: None,
@@ -325,6 +337,14 @@ impl HostState {
 
     pub fn limiter(&mut self) -> &mut dyn ResourceLimiter {
         self
+    }
+
+    /// Remaining wall-clock budget until [`Self::deadline`], or `None` when
+    /// no timeout was configured for this invocation.
+    #[must_use]
+    pub fn remaining(&self) -> Option<std::time::Duration> {
+        self.deadline
+            .map(|d| d.saturating_duration_since(Instant::now()))
     }
 
     /// `true` when this call's output exceeded [`Self::output_ceiling`]

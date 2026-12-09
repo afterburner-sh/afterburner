@@ -104,7 +104,11 @@ fn wrap_sab(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
                 if byte_length <= 0 || byte_length > (1i64 << 32) {
                     return crate::daemon_sab::ERR_BAD_WIDTH as i64;
                 }
-                caller.data().daemon_sab.alloc(byte_length as usize)
+                if caller.data().daemon_workers.is_some() && caller.data().manifold.worker {
+                    caller.data().daemon_sab.alloc(byte_length as usize)
+                } else {
+                    caller.data().daemon_sab.alloc_anon(byte_length as usize)
+                }
             },
         )
         .map_err(link_err)?;
@@ -117,6 +121,13 @@ fn wrap_sab(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
              desc_len: i32,
              byte_length: i64|
              -> i64 {
+                if caller.data().daemon_workers.is_none() || !caller.data().manifold.worker {
+                    record(
+                        &mut caller,
+                        "SharedArrayBuffer.open: permission denied (worker grant required)",
+                    );
+                    return crate::daemon_sab::ERR_IO as i64;
+                }
                 let Some(memory) = guest_memory(&mut caller) else {
                     return crate::daemon_sab::ERR_IO as i64;
                 };
@@ -157,6 +168,9 @@ fn wrap_sab(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
              out_ptr: i32,
              out_cap: i32|
              -> i32 {
+                if caller.data().daemon_workers.is_none() || !caller.data().manifold.worker {
+                    return -1;
+                }
                 let Some(memory) = guest_memory(&mut caller) else {
                     return -1;
                 };
@@ -294,10 +308,22 @@ fn wrap_sab(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
                 if byte_offset < 0 {
                     return crate::daemon_sab::ERR_OUT_OF_BOUNDS;
                 }
-                caller
-                    .data()
-                    .daemon_sab
-                    .wait(region_id, byte_offset as usize, expected, timeout_ms)
+                let effective_timeout_ms = if let Some(rem) = caller.data().remaining() {
+                    let remaining_ms = rem.as_millis().min(i64::MAX as u128) as i64;
+                    if timeout_ms < 0 || timeout_ms > remaining_ms {
+                        remaining_ms
+                    } else {
+                        timeout_ms
+                    }
+                } else {
+                    timeout_ms
+                };
+                caller.data().daemon_sab.wait(
+                    region_id,
+                    byte_offset as usize,
+                    expected,
+                    effective_timeout_ms,
+                )
             },
         )
         .map_err(link_err)?;
@@ -373,6 +399,15 @@ fn wrap_inspector(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError
             |mut caller: Caller<'_, HostState>, port: i32| -> i32 {
                 if !(0..=65535).contains(&port) {
                     caller.data_mut().last_error = format!("inspector.open: invalid port {port}");
+                    return crate::daemon_inspector::ERR_BIND;
+                }
+                if !crate::daemon_net_gate::listen_port_allowed(
+                    &caller.data().manifold.listen,
+                    port as u16,
+                ) {
+                    caller.data_mut().last_error = format!(
+                        "permission denied: inspector.open on port {port} is not granted by the manifold"
+                    );
                     return crate::daemon_inspector::ERR_BIND;
                 }
                 let inspector = match caller.data().daemon_inspector.clone() {
@@ -1337,8 +1372,14 @@ fn wrap_fs(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
                 if interval_ms < 0 {
                     return E_OTHER;
                 }
+                const MAX_WATCH_POLL_MS: u64 = 30_000;
+                let mut capped_ms = (interval_ms as u64).min(MAX_WATCH_POLL_MS);
+                if let Some(rem) = caller.data().remaining() {
+                    let remaining = rem.as_millis().min(u64::MAX as u128) as u64;
+                    capped_ms = capped_ms.min(remaining);
+                }
                 let m = caller.data().manifold.clone();
-                match fs_host::watch_poll(&path, interval_ms as u32, &m) {
+                match fs_host::watch_poll(&path, capped_ms as u32, &m) {
                     Ok(events) => {
                         let mut json = String::from("[");
                         for (i, e) in events.iter().enumerate() {
@@ -1500,6 +1541,14 @@ fn wrap_crypto(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
              key_ptr: i32,
              key_len: i32|
              -> i32 {
+                if matches!(
+                    caller.data().manifold.listen,
+                    afterburner_core::ListenAccess::None
+                ) {
+                    caller.data_mut().last_error =
+                        "permission denied: http3 listen is not granted by the manifold".into();
+                    return crate::daemon_http::LISTEN_ERR_PERMISSION;
+                }
                 let Some(memory) = guest_memory(&mut caller) else {
                     return E_OTHER;
                 };
@@ -1547,10 +1596,35 @@ fn wrap_crypto(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
                     Some(b) => b,
                     None => return E_OTHER,
                 };
+                let scheme = url.split_once("://").map(|(s, _)| s);
+                if !scheme.is_some_and(|s| s.eq_ignore_ascii_case("https")) {
+                    return map_err(
+                        &mut caller,
+                        afterburner_core::AfterburnerError::PermissionDenied(format!(
+                            "http3.{method} {url}: only https:// URLs are permitted"
+                        )),
+                    );
+                }
+                let manifold = caller.data().manifold.clone();
+                if let Err(e) = http_host::check_outbound_http(&method, &url, &manifold) {
+                    return map_err(&mut caller, e);
+                }
                 let Some(daemon) = caller.data().daemon_http.clone() else {
                     return crate::daemon_http::LISTEN_ERR_NO_DAEMON;
                 };
-                match crate::daemon_http3::h3_request_sync(&daemon, &url, &method, &body) {
+                let mut timeout = manifold
+                    .http_timeout_ms
+                    .map(std::time::Duration::from_millis);
+                if let Some(rem) = caller.data().remaining() {
+                    timeout = Some(timeout.map_or(rem, |t| t.min(rem)));
+                }
+                let max_resp = caller
+                    .data()
+                    .output_ceiling
+                    .min(crate::daemon_http3::MAX_H3_RESPONSE_BODY);
+                match crate::daemon_http3::h3_request_sync(
+                    &daemon, &url, &method, &body, timeout, max_resp,
+                ) {
                     Ok(json) => write_out(&mut caller, &memory, out_ptr, out_cap, json.as_bytes()),
                     Err(e) => map_err(&mut caller, afterburner_core::AfterburnerError::Host(e)),
                 }
@@ -1588,7 +1662,12 @@ fn wrap_crypto(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
                 // Same `listen`-axis gate as `host_http_listen`: the QUIC/UDP
                 // bind is inbound listening and obeys the same port grant.
                 if u16::try_from(port)
-                    .map(|p| !caller.data().manifold.listen.allows(p))
+                    .map(|p| {
+                        !crate::daemon_net_gate::listen_port_allowed(
+                            &caller.data().manifold.listen,
+                            p,
+                        )
+                    })
                     .unwrap_or(true)
                 {
                     caller.data_mut().last_error = format!(
@@ -1751,7 +1830,7 @@ fn wrap_os(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
                 let Some(memory) = guest_memory(&mut caller) else {
                     return E_OTHER;
                 };
-                let s = os_host::home_dir();
+                let s = os_host::home_dir_for(&caller.data().manifold.env);
                 write_out(&mut caller, &memory, out_ptr, out_cap, s.as_bytes())
             },
         )
@@ -1765,7 +1844,7 @@ fn wrap_os(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
                 let Some(memory) = guest_memory(&mut caller) else {
                     return E_OTHER;
                 };
-                let s = os_host::tmpdir();
+                let s = os_host::tmpdir_for(&caller.data().manifold.env);
                 write_out(&mut caller, &memory, out_ptr, out_cap, s.as_bytes())
             },
         )
@@ -1779,7 +1858,7 @@ fn wrap_os(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
                 let Some(memory) = guest_memory(&mut caller) else {
                     return E_OTHER;
                 };
-                let s = os_host::hostname();
+                let s = os_host::hostname_for(&caller.data().manifold.env);
                 write_out(&mut caller, &memory, out_ptr, out_cap, s.as_bytes())
             },
         )
@@ -2310,9 +2389,20 @@ fn wrap_fs_chunks(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError
                     Some(s) => s,
                     None => return E_OTHER,
                 };
+                if chunk_len < 0 {
+                    record(&mut caller, "fs.read_chunk: negative chunk_len");
+                    return E_OTHER;
+                }
+                const MAX_FS_CHUNK: usize = 16 * 1024 * 1024;
+                let max_chunk = caller
+                    .data()
+                    .memory_bytes
+                    .unwrap_or(MAX_FS_CHUNK)
+                    .min(MAX_FS_CHUNK);
+                let capped_len = (chunk_len as usize).min(max_chunk);
                 let offset = ((offset_hi as u64) << 32) | (offset_lo as u32 as u64);
                 let m = caller.data().manifold.clone();
-                match fs_host::read_chunk(&path, offset, chunk_len as usize, &m) {
+                match fs_host::read_chunk(&path, offset, capped_len, &m) {
                     Ok(bytes) => {
                         let encoded = base64::Engine::encode(
                             &base64::engine::general_purpose::STANDARD,
@@ -2783,6 +2873,10 @@ fn wrap_crypto_signing_streaming(linker: &mut Linker<HostState>) -> Result<(), A
                     Some(s) => s,
                     None => return 0,
                 };
+                if !caller.data().manifold.crypto {
+                    record(&mut caller, "crypto.createSign: permission denied");
+                    return 0;
+                }
                 match caller.data().sign_handles.open(&algo) {
                     Ok(id) => id as i64,
                     Err(e) => {
@@ -3195,15 +3289,25 @@ fn wrap_zlib(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
                             return E_OTHER;
                         }
                     };
+                    let max_output = caller
+                        .data()
+                        .memory_bytes
+                        .map_or(zlib_host::DEFAULT_MAX_DECOMPRESS, |m| {
+                            m.min(zlib_host::DEFAULT_MAX_DECOMPRESS)
+                        });
                     let result = match op {
                         ZlibOp::Deflate => zlib_host::deflate_sync(&input),
-                        ZlibOp::Inflate => zlib_host::inflate_sync(&input),
+                        ZlibOp::Inflate => zlib_host::inflate_sync_capped(&input, max_output),
                         ZlibOp::Gzip => zlib_host::gzip_sync(&input),
-                        ZlibOp::Gunzip => zlib_host::gunzip_sync(&input),
+                        ZlibOp::Gunzip => zlib_host::gunzip_sync_capped(&input, max_output),
                         ZlibOp::ZstdCompress => zlib_host::zstd_compress_sync(&input),
-                        ZlibOp::ZstdDecompress => zlib_host::zstd_decompress_sync(&input),
+                        ZlibOp::ZstdDecompress => {
+                            zlib_host::zstd_decompress_sync_capped(&input, max_output)
+                        }
                         ZlibOp::BrotliCompress => zlib_host::brotli_compress_sync(&input),
-                        ZlibOp::BrotliDecompress => zlib_host::brotli_decompress_sync(&input),
+                        ZlibOp::BrotliDecompress => {
+                            zlib_host::brotli_decompress_sync_capped(&input, max_output)
+                        }
                     };
                     match result {
                         Ok(bytes) => {
@@ -3597,10 +3701,22 @@ fn wrap_columnar(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError>
                     record(&mut caller, "columnar reply: negative blob_len");
                     return E_OTHER;
                 }
+                let ceiling = caller.data().output_ceiling;
+                if blob_len as usize > ceiling {
+                    caller.data_mut().raw_output_overflow = true;
+                    record(
+                        &mut caller,
+                        &format!(
+                            "columnar reply: {blob_len} bytes exceeds the {ceiling} byte ceiling (FuelGauge::output_bytes)"
+                        ),
+                    );
+                    return E_OTHER;
+                }
                 let Some(memory) = guest_memory(&mut caller) else {
                     return E_OTHER;
                 };
-                let Some(bytes) = read_bytes(&memory, &caller, blob_ptr, blob_len) else {
+                let Some(bytes) = guest_slice(&memory, &caller, blob_ptr, blob_len).map(Vec::from)
+                else {
                     record(&mut caller, "columnar reply: blob slice out of bounds");
                     return E_OTHER;
                 };
@@ -3774,6 +3890,10 @@ fn wrap_shadow_bcrypt(linker: &mut Linker<HostState>) -> Result<(), AfterburnerE
                     Ok(s) => s,
                     Err(_) => return E_OTHER,
                 };
+                if !caller.data().manifold.crypto {
+                    record(&mut caller, "bcrypt.hash: permission denied");
+                    return E_PERMISSION;
+                }
                 #[cfg(feature = "shadow-bcrypt")]
                 {
                     let cost_u = if cost <= 0 { 0 } else { cost as u32 };
@@ -3822,6 +3942,10 @@ fn wrap_shadow_bcrypt(linker: &mut Linker<HostState>) -> Result<(), AfterburnerE
                     Ok(s) => s,
                     Err(_) => return E_OTHER,
                 };
+                if !caller.data().manifold.crypto {
+                    record(&mut caller, "bcrypt.verify: permission denied");
+                    return E_PERMISSION;
+                }
                 #[cfg(feature = "shadow-bcrypt")]
                 {
                     match afterburner_node_compat::shadows::bcrypt::verify(password, hash) {
@@ -3848,6 +3972,10 @@ fn wrap_shadow_bcrypt(linker: &mut Linker<HostState>) -> Result<(), AfterburnerE
             NS,
             "host_shadow_bcrypt_gen_salt",
             |mut caller: Caller<'_, HostState>, rounds: i32, out_ptr: i32, out_cap: i32| -> i32 {
+                if !caller.data().manifold.crypto {
+                    record(&mut caller, "bcrypt.genSalt: permission denied");
+                    return E_PERMISSION;
+                }
                 #[cfg(feature = "shadow-bcrypt")]
                 {
                     let Some(memory) = guest_memory(&mut caller) else {
@@ -3902,6 +4030,10 @@ fn wrap_shadow_argon2(linker: &mut Linker<HostState>) -> Result<(), AfterburnerE
                     Ok(s) => s,
                     Err(_) => return E_OTHER,
                 };
+                if !caller.data().manifold.crypto {
+                    record(&mut caller, "argon2.hash: permission denied");
+                    return E_PERMISSION;
+                }
                 #[cfg(feature = "shadow-argon2")]
                 {
                     let ty_u = if ty < 0 { 2 } else { ty as u8 };
@@ -3916,8 +4048,11 @@ fn wrap_shadow_argon2(linker: &mut Linker<HostState>) -> Result<(), AfterburnerE
                     } else {
                         parallelism as u32
                     };
-                    match afterburner_node_compat::shadows::argon2::hash(
-                        password, ty_u, t_u, m_u, p_u,
+                    let max_m = afterburner_node_compat::shadows::argon2::max_memory_kib_from_bytes(
+                        caller.data().memory_bytes,
+                    );
+                    match afterburner_node_compat::shadows::argon2::hash_with_limits(
+                        password, ty_u, t_u, m_u, p_u, max_m,
                     ) {
                         Ok(s) => write_out(&mut caller, &memory, out_ptr, out_cap, s.as_bytes()),
                         Err(e) => {
@@ -3971,9 +4106,18 @@ fn wrap_shadow_argon2(linker: &mut Linker<HostState>) -> Result<(), AfterburnerE
                     Ok(s) => s,
                     Err(_) => return E_OTHER,
                 };
+                if !caller.data().manifold.crypto {
+                    record(&mut caller, "argon2.verify: permission denied");
+                    return E_PERMISSION;
+                }
                 #[cfg(feature = "shadow-argon2")]
                 {
-                    match afterburner_node_compat::shadows::argon2::verify(hash, password) {
+                    let max_m = afterburner_node_compat::shadows::argon2::max_memory_kib_from_bytes(
+                        caller.data().memory_bytes,
+                    );
+                    match afterburner_node_compat::shadows::argon2::verify_with_limits(
+                        hash, password, max_m,
+                    ) {
                         Ok(true) => 1,
                         Ok(false) => 0,
                         Err(e) => {
@@ -4014,6 +4158,10 @@ fn wrap_shadow_argon2(linker: &mut Linker<HostState>) -> Result<(), AfterburnerE
                     Ok(s) => s,
                     Err(_) => return E_OTHER,
                 };
+                if !caller.data().manifold.crypto {
+                    record(&mut caller, "argon2.needsRehash: permission denied");
+                    return E_PERMISSION;
+                }
                 #[cfg(feature = "shadow-argon2")]
                 {
                     let ty_u = if ty < 0 { 2 } else { ty as u8 };
@@ -4094,6 +4242,10 @@ fn wrap_shadow_jwt(linker: &mut Linker<HostState>) -> Result<(), AfterburnerErro
                     Ok(s) => s,
                     Err(_) => return E_OTHER,
                 };
+                if !caller.data().manifold.crypto {
+                    record(&mut caller, "jsonwebtoken.sign: permission denied");
+                    return E_PERMISSION;
+                }
                 #[cfg(feature = "shadow-jsonwebtoken")]
                 {
                     match afterburner_node_compat::shadows::jsonwebtoken::sign(
@@ -4152,6 +4304,10 @@ fn wrap_shadow_jwt(linker: &mut Linker<HostState>) -> Result<(), AfterburnerErro
                     Ok(s) => s,
                     Err(_) => return E_OTHER,
                 };
+                if !caller.data().manifold.crypto {
+                    record(&mut caller, "jsonwebtoken.verify: permission denied");
+                    return E_PERMISSION;
+                }
                 #[cfg(feature = "shadow-jsonwebtoken")]
                 {
                     match afterburner_node_compat::shadows::jsonwebtoken::verify(
@@ -4294,7 +4450,12 @@ fn wrap_process_exit(linker: &mut Linker<HostState>) -> Result<(), AfterburnerEr
         .func_wrap(
             NS,
             "host_process_exit",
-            |_caller: Caller<'_, HostState>, code: i32| -> wasmtime::Result<()> {
+            |mut caller: Caller<'_, HostState>, code: i32| -> wasmtime::Result<()> {
+                if !caller.data().manifold.allow_exit {
+                    let msg = "permission denied: process.exit is not permitted by the manifold";
+                    caller.data_mut().last_error = msg.into();
+                    return Err(wasmtime::Error::msg(msg));
+                }
                 Err(I32Exit(code).into())
             },
         )
@@ -5431,7 +5592,12 @@ fn wrap_shadow_sqlite3(linker: &mut Linker<HostState>) -> Result<(), Afterburner
                 #[cfg(feature = "shadow-sqlite3")]
                 {
                     let shadow = caller.data().sqlite3_shadow.clone();
-                    match shadow.open(&path) {
+                    let manifold = caller.data().manifold.clone();
+                    let limits = afterburner_node_compat::shadows::sqlite3::SqliteLimits {
+                        memory_bytes: caller.data().memory_bytes,
+                        deadline: caller.data().deadline,
+                    };
+                    match shadow.open_with_policy(&path, &manifold, limits) {
                         Ok(id) => id,
                         Err(e) => {
                             caller.data_mut().last_error = e.to_string();
@@ -5733,7 +5899,11 @@ fn wrap_shadow_sharp(linker: &mut Linker<HostState>) -> Result<(), AfterburnerEr
                 #[cfg(feature = "shadow-sharp")]
                 {
                     use base64::Engine as _;
-                    match afterburner_node_compat::shadows::sharp::run(&json) {
+                    let manifold = caller.data().manifold.clone();
+                    let mem = caller.data().memory_bytes;
+                    match afterburner_node_compat::shadows::sharp::run_with_policy(
+                        &json, &manifold, mem,
+                    ) {
                         Ok(bytes) => {
                             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                             write_out(&mut caller, &memory, out_ptr, out_cap, b64.as_bytes())
@@ -5773,7 +5943,11 @@ fn wrap_shadow_sharp(linker: &mut Linker<HostState>) -> Result<(), AfterburnerEr
                 };
                 #[cfg(feature = "shadow-sharp")]
                 {
-                    match afterburner_node_compat::shadows::sharp::metadata(&json) {
+                    let manifold = caller.data().manifold.clone();
+                    let mem = caller.data().memory_bytes;
+                    match afterburner_node_compat::shadows::sharp::metadata_with_policy(
+                        &json, &manifold, mem,
+                    ) {
                         Ok(s) => write_out(&mut caller, &memory, out_ptr, out_cap, s.as_bytes()),
                         Err(e) => {
                             caller.data_mut().last_error = e;
@@ -5810,7 +5984,11 @@ fn wrap_shadow_sharp(linker: &mut Linker<HostState>) -> Result<(), AfterburnerEr
                 };
                 #[cfg(feature = "shadow-sharp")]
                 {
-                    match afterburner_node_compat::shadows::sharp::stats(&json) {
+                    let manifold = caller.data().manifold.clone();
+                    let mem = caller.data().memory_bytes;
+                    match afterburner_node_compat::shadows::sharp::stats_with_policy(
+                        &json, &manifold, mem,
+                    ) {
                         Ok(s) => write_out(&mut caller, &memory, out_ptr, out_cap, s.as_bytes()),
                         Err(e) => {
                             caller.data_mut().last_error = e;
@@ -5962,15 +6140,11 @@ fn wrap_wasm_loader(linker: &mut Linker<HostState>) -> Result<(), AfterburnerErr
         .func_wrap(
             NS,
             "host_wasm_instantiate",
-            |mut caller: Caller<'_, HostState>, module_id: i64| -> i64 {
+            |mut caller: Caller<'_, HostState>, module_id: i64| -> wasmtime::Result<i64> {
+                let budget = wasm_exec_budget(&caller);
                 let loader = caller.data().wasm_loader.clone();
-                match loader.instantiate(module_id as u64) {
-                    Ok(id) => id as i64,
-                    Err(e) => {
-                        caller.data_mut().last_error = e.to_string();
-                        -1
-                    }
-                }
+                let (res, used) = loader.instantiate_with_budget(module_id as u64, budget);
+                finish_wasm_budgeted(&mut caller, res, used, -1, |_, id| id as i64)
             },
         )
         .map_err(link_err)?;
@@ -5998,15 +6172,15 @@ fn wrap_wasm_loader(linker: &mut Linker<HostState>) -> Result<(), AfterburnerErr
              args_len: i32,
              out_ptr: i32,
              out_cap: i32|
-             -> i32 {
+             -> wasmtime::Result<i32> {
                 let Some(memory) = guest_memory(&mut caller) else {
-                    return E_OTHER;
+                    return Ok(E_OTHER);
                 };
                 let Some(name) = read_str(&memory, &caller, name_ptr, name_len) else {
-                    return E_OTHER;
+                    return Ok(E_OTHER);
                 };
                 let Some(args_json) = read_str(&memory, &caller, args_ptr, args_len) else {
-                    return E_OTHER;
+                    return Ok(E_OTHER);
                 };
                 let args: Vec<WasmValue> =
                     match serde_json::from_str::<serde_json::Value>(&args_json) {
@@ -6017,28 +6191,25 @@ fn wrap_wasm_loader(linker: &mut Linker<HostState>) -> Result<(), AfterburnerErr
                                 Ok(v) => v,
                                 Err(e) => {
                                     caller.data_mut().last_error = e.to_string();
-                                    return E_OTHER;
+                                    return Ok(E_OTHER);
                                 }
                             }
                         }
                         _ => {
                             record(&mut caller, "wasm.call: args must be a JSON array");
-                            return E_OTHER;
+                            return Ok(E_OTHER);
                         }
                     };
+                let budget = wasm_exec_budget(&caller);
                 let loader = caller.data().wasm_loader.clone();
-                match loader.call_export(instance_id as u64, &name, args) {
-                    Ok(results) => {
-                        let v: Vec<serde_json::Value> =
-                            results.iter().map(WasmValue::to_json).collect();
-                        let s = serde_json::to_string(&v).unwrap_or_else(|_| "[]".into());
-                        write_out(&mut caller, &memory, out_ptr, out_cap, s.as_bytes())
-                    }
-                    Err(e) => {
-                        caller.data_mut().last_error = e.to_string();
-                        E_OTHER
-                    }
-                }
+                let (res, used) =
+                    loader.call_export_with_budget(instance_id as u64, &name, args, budget);
+                finish_wasm_budgeted(&mut caller, res, used, E_OTHER, |caller, results| {
+                    let v: Vec<serde_json::Value> =
+                        results.iter().map(WasmValue::to_json).collect();
+                    let s = serde_json::to_string(&v).unwrap_or_else(|_| "[]".into());
+                    write_out(caller, &memory, out_ptr, out_cap, s.as_bytes())
+                })
             },
         )
         .map_err(link_err)?;
@@ -6725,26 +6896,56 @@ fn wrap_wasm_loader(linker: &mut Linker<HostState>) -> Result<(), AfterburnerErr
              module_id: i64,
              cfg_ptr: i32,
              cfg_len: i32|
-             -> i32 {
+             -> wasmtime::Result<i32> {
                 let Some(memory) = guest_memory(&mut caller) else {
-                    return -1;
+                    return Ok(-1);
                 };
                 let Some(cfg) = read_str(&memory, &caller, cfg_ptr, cfg_len) else {
-                    return -1;
+                    return Ok(-1);
                 };
+                let budget = wasm_exec_budget(&caller);
                 let loader = caller.data().wasm_loader.clone();
-                match loader.run_wasi(module_id as u64, &cfg) {
-                    Ok(code) => code,
-                    Err(e) => {
-                        caller.data_mut().last_error = e.to_string();
-                        -1
-                    }
-                }
+                let manifold = caller.data().manifold.clone();
+                let output_ceiling = caller.data().output_ceiling;
+                let (res, used) =
+                    loader.run_wasi(module_id as u64, &cfg, &manifold, output_ceiling, budget);
+                finish_wasm_budgeted(&mut caller, res, used, -1, |_, code| code)
             },
         )
         .map_err(link_err)?;
 
     Ok(())
+}
+
+fn wasm_exec_budget(caller: &Caller<'_, HostState>) -> crate::wasm_loader::ExecBudget {
+    crate::wasm_loader::ExecBudget {
+        fuel: caller.get_fuel().ok(),
+        deadline: caller.data().deadline,
+    }
+}
+
+fn finish_wasm_budgeted<T, R>(
+    caller: &mut Caller<'_, HostState>,
+    res: afterburner_core::Result<T>,
+    used: u64,
+    err_sentinel: R,
+    on_ok: impl FnOnce(&mut Caller<'_, HostState>, T) -> R,
+) -> wasmtime::Result<R> {
+    if let Ok(rem) = caller.get_fuel() {
+        let _ = caller.set_fuel(rem.saturating_sub(used));
+    }
+    match res {
+        Ok(val) => Ok(on_ok(caller, val)),
+        Err(AfterburnerError::FuelExhausted) => {
+            let _ = caller.set_fuel(0);
+            Err(wasmtime::Trap::OutOfFuel.into())
+        }
+        Err(AfterburnerError::Timeout) => Err(wasmtime::Trap::Interrupt.into()),
+        Err(e) => {
+            caller.data_mut().last_error = e.to_string();
+            Ok(err_sentinel)
+        }
+    }
 }
 
 // ---- helpers -------------------------------------------------------------
