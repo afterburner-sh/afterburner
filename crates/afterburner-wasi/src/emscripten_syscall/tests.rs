@@ -32,7 +32,7 @@ fn make_store_and_linker() -> (Store<EmbedderState>, Linker<EmbedderState>) {
     store.set_fuel(100_000_000).expect("set_fuel");
 
     // 2-page memory (128 KiB) - more than enough for all test offsets.
-    let mem_ty = MemoryType::new(2, None);
+    let mem_ty = MemoryType::new(2, None).expect("memory type");
     let mem = Memory::new(&mut store, mem_ty).expect("memory");
     store.data_mut().pyodide_memory = Some(mem);
 

@@ -161,7 +161,21 @@ crossterm = "0.29"
 # prompt rendering (no editor/fuzzy/history extras).
 dialoguer = { version = "0.12", default-features = false }
 
-wasmtime = { version = "49", features = ["cranelift", "cache", "gc"] }
+wasmtime = { version = "51", default-features = false, features = [
+    "runtime",
+    "std",
+    "cranelift",
+    "cache",
+    "pooling-allocator",
+    "gc",
+    "gc-drc",
+    "gc-copying",
+    "gc-null",
+    "parallel-compilation",
+    "threads",
+    "backtrace",
+    "anyhow",
+] }
 anyhow = "1"
 
 # B2 daemon-mode HTTP server plumbing. The listeners run on nuclei; these
@@ -208,7 +222,7 @@ httpdate = "1"
 # amalgamation (~2 MB compile-time cost). `cache` enables
 # `prepare_cached`/`CachedStatement`, so repeated `db.run`/`get`/`all`
 # calls with the same SQL skip re-parsing and re-planning.
-rusqlite = { version = "0.40", default-features = false, features = ["bundled", "cache"] }
+rusqlite = { version = "0.40", default-features = false, features = ["bundled", "cache", "hooks", "limits"] }
 
 # L3 shadow for `sharp`. Both crates are 100% pure Rust:
 #   * `image` — codec layer (PNG, JPEG, WebP, GIF, BMP, TIFF)

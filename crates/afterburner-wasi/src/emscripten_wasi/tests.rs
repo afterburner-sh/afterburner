@@ -32,7 +32,7 @@ fn make_store_and_linker() -> (Store<EmbedderState>, Linker<EmbedderState>) {
     let mut store = Store::new(engine, EmbedderState::headless());
     store.set_fuel(100_000_000).expect("set_fuel");
 
-    let mem_ty = MemoryType::new(4, None); // 4 pages = 256 KiB
+    let mem_ty = MemoryType::new(4, None).expect("memory type"); // 4 pages = 256 KiB
     let mem = Memory::new(&mut store, mem_ty).expect("memory");
     store.data_mut().pyodide_memory = Some(mem);
 

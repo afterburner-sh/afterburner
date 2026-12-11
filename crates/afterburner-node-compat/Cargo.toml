@@ -16,54 +16,54 @@ description = "Afterburner Node.js compat — polyfills + host shims"
 [dependencies]
 afterburner-core.workspace = true
 kovan-map.workspace = true
-rquickjs.workspace = true
+rquickjs = { workspace = true, optional = true }
 serde_json.workspace = true
-sha2.workspace = true
-sha1.workspace = true
-hmac.workspace = true
-md-5.workspace = true
-getrandom.workspace = true
-aes-gcm.workspace = true
-aes.workspace = true
-cbc.workspace = true
-pbkdf2.workspace = true
-scrypt.workspace = true
-rsa.workspace = true
-p256.workspace = true
-p384.workspace = true
-p521.workspace = true
-ed25519-dalek.workspace = true
-x25519-dalek.workspace = true
-ctr.workspace = true
-aes-kw.workspace = true
-sha3.workspace = true
-num-bigint-dig.workspace = true
-num-traits.workspace = true
-num-integer.workspace = true
-spki.workspace = true
-pkcs8.workspace = true
+sha2 = { workspace = true, optional = true }
+sha1 = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
+md-5 = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+aes-gcm = { workspace = true, optional = true }
+aes = { workspace = true, optional = true }
+cbc = { workspace = true, optional = true }
+pbkdf2 = { workspace = true, optional = true }
+scrypt = { workspace = true, optional = true }
+rsa = { workspace = true, optional = true }
+p256 = { workspace = true, optional = true }
+p384 = { workspace = true, optional = true }
+p521 = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
+x25519-dalek = { workspace = true, optional = true }
+ctr = { workspace = true, optional = true }
+aes-kw = { workspace = true, optional = true }
+sha3 = { workspace = true, optional = true }
+num-bigint-dig = { workspace = true, optional = true }
+num-traits = { workspace = true, optional = true }
+num-integer = { workspace = true, optional = true }
+spki = { workspace = true, optional = true }
+pkcs8 = { workspace = true, optional = true }
 base64.workspace = true
 hex.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, optional = true }
 ureq.workspace = true
-flate2.workspace = true
+flate2 = { workspace = true, optional = true }
 # zstd codec (Node 24+ stable). Statically linked C library plus a
 # safe-Rust wrapper. Used by `zlib.zstdCompress*` / `zstdDecompress*`
 # host fns and the `compression`-stream `'zstd'` format.
-zstd.workspace = true
+zstd = { workspace = true, optional = true }
 # Brotli codec — pure-Rust impl (no C dependency). Backs the
 # `zlib.brotliCompress*` / `brotliDecompress*` host fns.
-brotli.workspace = true
+brotli = { workspace = true, optional = true }
 kovan-channel.workspace = true
 # B7 dns expansion — hickory-resolver replaces ToSocketAddrs for
 # record-type-aware lookups (MX/TXT/CNAME/...). We run it
 # synchronously from a worker thread; the timeout pattern is shared
 # with `lookup`.
-hickory-resolver = { workspace = true }
+hickory-resolver = { workspace = true, optional = true }
 # hickory 0.26 is async-only: nuclei drives it (`dns_runtime.rs` is its
 # `RuntimeProvider`; `async-trait` is the shape of hickory's timer and UDP traits).
-nuclei = { workspace = true }
-async-trait = { workspace = true }
+nuclei = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
 
 # L3 shadows — pure-Rust substitutes for popular npm packages with
 # .node native addons. Each shadow gated behind its own feature so
@@ -86,6 +86,42 @@ fast_image_resize = { workspace = true, optional = true }
 tempfile.workspace = true
 
 [features]
+# Default enables the full Node.js compatibility surface (rquickjs native
+# host installer, node:crypto/WebCrypto, node:dns, node:zlib). WASM-only
+# consumers can disable `native` to drop rquickjs/bindgen, and slim
+# embedders can disable `crypto`/`dns`/`zlib` to avoid RustCrypto,
+# hickory-resolver, and brotli/zstd/flate2.
+default = ["native", "crypto", "dns", "zlib"]
+native = ["dep:rquickjs", "crypto", "dns", "zlib"]
+crypto = [
+    "dep:sha2",
+    "dep:sha1",
+    "dep:hmac",
+    "dep:md-5",
+    "dep:getrandom",
+    "dep:aes-gcm",
+    "dep:aes",
+    "dep:cbc",
+    "dep:pbkdf2",
+    "dep:scrypt",
+    "dep:rsa",
+    "dep:p256",
+    "dep:p384",
+    "dep:p521",
+    "dep:ed25519-dalek",
+    "dep:x25519-dalek",
+    "dep:ctr",
+    "dep:aes-kw",
+    "dep:sha3",
+    "dep:num-bigint-dig",
+    "dep:num-traits",
+    "dep:num-integer",
+    "dep:spki",
+    "dep:pkcs8",
+    "dep:uuid",
+]
+dns = ["dep:hickory-resolver", "dep:nuclei", "dep:async-trait"]
+zlib = ["dep:flate2", "dep:zstd", "dep:brotli"]
 # L3 shadow features. Off by default — enable via
 # `--features shadow-<pkg>` or bundle via `afterburner/bin` if
 # the CLI wants the full shadow set.

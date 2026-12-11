@@ -13,7 +13,21 @@
 //! (wildcards, port constraints) is identical across TCP, TLS, and the Python
 //! socket syscall layer.
 
-use afterburner_core::{Manifold, NetAccess};
+use afterburner_core::{ListenAccess, Manifold, NetAccess};
+
+/// Whether binding inbound `port` is permitted by `listen`.
+///
+/// Port `0` asks the OS to pick an ephemeral port, which escapes any
+/// specific `Ports` or `PortRange` grant — so port `0` is allowed only
+/// under `ListenAccess::Any`.
+#[must_use]
+pub fn listen_port_allowed(listen: &ListenAccess, port: u16) -> bool {
+    if port == 0 {
+        matches!(listen, ListenAccess::Any)
+    } else {
+        listen.allows(port)
+    }
+}
 
 /// Whether `host:port` is permitted by the manifold's outbound net policy.
 ///
@@ -77,7 +91,20 @@ pub fn host_allowed(host: &str, port: u16, allow: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use afterburner_core::{Manifold, NetAccess};
+    use afterburner_core::{ListenAccess, Manifold, NetAccess};
+
+    #[test]
+    fn listen_port_zero_requires_any() {
+        assert!(!listen_port_allowed(&ListenAccess::None, 0));
+        assert!(!listen_port_allowed(&ListenAccess::Ports(vec![8080]), 0));
+        assert!(!listen_port_allowed(
+            &ListenAccess::PortRange(8000, 9000),
+            0
+        ));
+        assert!(listen_port_allowed(&ListenAccess::Any, 0));
+        assert!(listen_port_allowed(&ListenAccess::Ports(vec![8080]), 8080));
+        assert!(!listen_port_allowed(&ListenAccess::Ports(vec![8080]), 8081));
+    }
 
     #[test]
     fn sealed_denies_all() {

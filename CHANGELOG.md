@@ -3,6 +3,50 @@
 All notable changes to afterburner are documented here. This project adheres to
 [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Security
+
+- Enforce `Manifold` capability gates and `FuelGauge` resource bounds uniformly across host
+  imports, nested `WebAssembly.*` / WASI sub-runners, SharedArrayBuffer, daemon transport
+  coordinators, and native shadows (`sqlite3`, `sharp`, `argon2`, `bcrypt`, `jsonwebtoken`).
+- Separate `Manifold::worker` from `Manifold::child_process` so `--allow-worker` no longer
+  implies `child_process.execSync`.
+- Upgrade Wasmtime from `49` to `51` (`51.0.1`), picking up the upstream GHSA-pv4f-cfmc-gph7
+  fuel-amplification mitigation (`enable_licm = false` under `consume_fuel(true)`) on all
+  untrusted `.wasm` compilation (`WasmCombustor::untrusted_engine`, `nested_engine`,
+  `EmbedderVm`, `WasmLoader`). The trusted first-party built-in QuickJS plugin engine keeps
+  `enable_licm = true` (recovering and beating Wasmtime 49 guest throughput).
+
+### Changed
+
+- `host_columnar_reply` now enforces `FuelGauge::output_bytes` (default `DEFAULT_OUTPUT_BYTES`,
+  64 MiB; or any lower per-call `output_bytes` ceiling such as 16 MiB), returning
+  `AfterburnerError::OutputTooLarge { limit }` when a columnar reply blob exceeds the ceiling
+  (previously uncapped; raise `FuelGauge::output_bytes` if larger columnar replies are needed).
+- `process.exit` in one-shot execution under `Manifold::allow_exit = false` returns a clean
+  typed `AfterburnerError::PermissionDenied` (no raw wasm backtrace); under the embedded daemon
+  exit policy (`set_exit_process_on_guest_exit(false)`), guest `process.exit` terminates only
+  the shard cleanly regardless of `allow_exit`.
+- Nested `WebAssembly.*` modules run on a per-combustor engine using epoch interruption and
+  coarse-grain fuel charging, inheriting `WasmConfig::spawn_epoch_ticker`, `parallel_compilation`,
+  and `ticker_governance` from `WasmCombustor` (with `WasmCombustor::increment_epoch()` /
+  `nested_engine()` for embedder-driven epochs).
+- Outbound UDP (`dgram.Socket.prototype.send` implicit `bind(0)`) is permitted under
+  `NetAccess::OutboundFull` without requiring a `ListenAccess` grant; explicit non-zero port
+  binds remain gated on `ListenAccess`.
+- SQLite shadow query limits now report the specific limit hit (VM step limit, result row
+  limit, result byte limit, or timeout); `crypto.createSign` / `createVerify` surface
+  `EACCES` permission errors when `Manifold::crypto` is false; streaming hash/sign handle
+  tables evict the oldest handle on cap instead of permanently rejecting new handles.
+- **Wasmtime `49` -> `51` on-disk compile cache compatibility:** modules serialized by Wasmtime
+  49 (`.cwasm` files in on-disk AOT caches, including `WasmCombustor::serialize_module` /
+  `register_precompiled_deserialize` and the plugin `.cwasm` cache) are rejected by Wasmtime
+  51, so embedders with an on-disk compile cache pay a one-time cold recompile on upgrade.
+  `WasmCombustor::register_precompiled` and `register_dyn` now compile and deserialize on a
+  dedicated `untrusted_engine()` driven by the same governed epoch ticker and
+  `WasmCombustor::increment_epoch()`.
+
 ## [0.3.3] - 2026-11-17
 
 ### Fixed

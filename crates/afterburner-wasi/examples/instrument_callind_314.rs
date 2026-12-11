@@ -145,7 +145,8 @@ impl Reencode for CallIndRecorder {
         let ma = MemArg {
             offset: 0,
             align: 2,
-            memory_index: 0,
+            target: wasm_encoder::MemArgTarget::Memory(0),
+            ordering: None,
         };
 
         while !reader.eof() {
@@ -188,7 +189,8 @@ impl Reencode for CallIndRecorder {
                         f.instruction(&Instruction::I32Load(MemArg {
                             offset: 4,
                             align: 2,
-                            memory_index: 0,
+                            target: wasm_encoder::MemArgTarget::Memory(0),
+                            ordering: None,
                         }));
                         f.instruction(&Instruction::I32Store(ma));
                         // [SCRATCH+24] = mem[ob_type+24] = tp_dealloc (re-read)
@@ -197,12 +199,14 @@ impl Reencode for CallIndRecorder {
                         f.instruction(&Instruction::I32Load(MemArg {
                             offset: 4,
                             align: 2,
-                            memory_index: 0,
+                            target: wasm_encoder::MemArgTarget::Memory(0),
+                            ordering: None,
                         }));
                         f.instruction(&Instruction::I32Load(MemArg {
                             offset: 24,
                             align: 2,
-                            memory_index: 0,
+                            target: wasm_encoder::MemArgTarget::Memory(0),
+                            ordering: None,
                         }));
                         f.instruction(&Instruction::I32Store(ma));
                         // [SCRATCH+28] = mem[ob_type+84] = tp_flags
@@ -211,12 +215,14 @@ impl Reencode for CallIndRecorder {
                         f.instruction(&Instruction::I32Load(MemArg {
                             offset: 4,
                             align: 2,
-                            memory_index: 0,
+                            target: wasm_encoder::MemArgTarget::Memory(0),
+                            ordering: None,
                         }));
                         f.instruction(&Instruction::I32Load(MemArg {
                             offset: 84,
                             align: 2,
-                            memory_index: 0,
+                            target: wasm_encoder::MemArgTarget::Memory(0),
+                            ordering: None,
                         }));
                         f.instruction(&Instruction::I32Store(ma));
                         // [SCRATCH+32] = mem[ob_type+12] = tp_name (3.14 PyTypeObject
@@ -228,12 +234,14 @@ impl Reencode for CallIndRecorder {
                         f.instruction(&Instruction::I32Load(MemArg {
                             offset: 4,
                             align: 2,
-                            memory_index: 0,
+                            target: wasm_encoder::MemArgTarget::Memory(0),
+                            ordering: None,
                         }));
                         f.instruction(&Instruction::I32Load(MemArg {
                             offset: 12,
                             align: 2,
-                            memory_index: 0,
+                            target: wasm_encoder::MemArgTarget::Memory(0),
+                            ordering: None,
                         }));
                         f.instruction(&Instruction::I32Store(ma));
                     }

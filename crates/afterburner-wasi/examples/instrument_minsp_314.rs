@@ -98,7 +98,8 @@ impl Reencode for MinSpRecorder {
         let ma = MemArg {
             offset: 0,
             align: 2,
-            memory_index: 0,
+            target: wasm_encoder::MemArgTarget::Memory(0),
+            ordering: None,
         };
         while !reader.eof() {
             let op = reader.read().map_err(ReencodeError::ParseError)?;

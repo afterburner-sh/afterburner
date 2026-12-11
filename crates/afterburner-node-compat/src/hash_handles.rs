@@ -16,7 +16,14 @@
 use crate::crypto_host::{DigestState, HmacState};
 use afterburner_core::{AfterburnerError, Result};
 use kovan_map::HopscotchMap;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Maximum live streaming hash/HMAC handles per runtime store. When a
+/// long-running daemon creates more than this many handles without finalizing
+/// older ones, the oldest slot in the FIFO ring is evicted in O(1) so
+/// `createHash` / `createHmac` stay bounded in memory without ever bricking.
+const MAX_HASH_HANDLES: usize = 1024;
 
 /// One handle slot. A handle is either a plain digest (SHA-2 family,
 /// MD5) or a keyed HMAC. `update` and `finalize` dispatch to whichever.
@@ -30,6 +37,10 @@ pub enum HashHandleKind {
 pub struct HashHandleStore {
     states: HopscotchMap<u64, HashHandleKind>,
     next_id: AtomicU64,
+    /// Fixed-size FIFO ring tracking the most recent `MAX_HASH_HANDLES`
+    /// allocated ids. Lazily allocated on first `open_*` so thrusts that
+    /// never open streaming hashes pay zero heap allocation.
+    ring: OnceLock<Box<[AtomicU64]>>,
 }
 
 impl HashHandleStore {
@@ -37,22 +48,32 @@ impl HashHandleStore {
         Self::default()
     }
 
+    fn insert_bounded(&self, kind: HashHandleKind) -> u64 {
+        let id = self.alloc_id();
+        let ring = self
+            .ring
+            .get_or_init(|| (0..MAX_HASH_HANDLES).map(|_| AtomicU64::new(0)).collect());
+        let slot = ((id - 1) as usize) % MAX_HASH_HANDLES;
+        let evicted = ring[slot].swap(id, Ordering::AcqRel);
+        if evicted != 0 {
+            let _ = self.states.remove(&evicted);
+        }
+        self.states.insert(id, kind);
+        id
+    }
+
     /// Open a plain-digest handle. `algorithm` is a hash name
     /// (`sha256`, `sha384`, `sha512`, `md5`).
     pub fn open_digest(&self, algorithm: &str) -> Result<u64> {
         let state = DigestState::new(algorithm)?;
-        let id = self.alloc_id();
-        self.states.insert(id, HashHandleKind::Digest(state));
-        Ok(id)
+        Ok(self.insert_bounded(HashHandleKind::Digest(state)))
     }
 
     /// Open a keyed HMAC handle. `algorithm` is a hash name; `key` is
     /// the HMAC key bytes.
     pub fn open_hmac(&self, algorithm: &str, key: &[u8]) -> Result<u64> {
         let state = HmacState::new(algorithm, key)?;
-        let id = self.alloc_id();
-        self.states.insert(id, HashHandleKind::Hmac(state));
-        Ok(id)
+        Ok(self.insert_bounded(HashHandleKind::Hmac(state)))
     }
 
     pub fn update(&self, handle: u64, data: &[u8]) -> Result<()> {
@@ -84,5 +105,34 @@ impl HashHandleStore {
 
     fn alloc_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abandoned_handles_evict_oldest_without_bricking_create_hash() {
+        let store = HashHandleStore::new();
+        let mut first_batch = Vec::new();
+        for _ in 0..(MAX_HASH_HANDLES + 64) {
+            let id = store
+                .open_digest("sha256")
+                .expect("open_digest must succeed");
+            first_batch.push(id);
+        }
+        // The oldest 64 abandoned handles were evicted to keep the table bounded.
+        for &evicted_id in &first_batch[..64] {
+            assert!(
+                store.finalize(evicted_id).is_err(),
+                "expected handle {evicted_id} to have been evicted"
+            );
+        }
+        // Newer handles remain valid and compute accurate digests.
+        let latest = *first_batch.last().unwrap();
+        store.update(latest, b"hello").expect("update latest");
+        let digest = store.finalize(latest).expect("finalize latest");
+        assert_eq!(digest.len(), 32);
     }
 }

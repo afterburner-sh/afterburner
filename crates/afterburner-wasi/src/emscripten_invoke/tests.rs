@@ -39,7 +39,7 @@ fn make_store_and_linker(n_slots: u32) -> (Store<EmbedderState>, Linker<Embedder
     let mut store = Store::new(engine, EmbedderState::headless());
     store.set_fuel(100_000_000).expect("set_fuel");
 
-    let tbl_ty = TableType::new(wasmtime::RefType::FUNCREF, n_slots, None);
+    let tbl_ty = TableType::new(wasmtime::RefType::FUNCREF, n_slots, None).expect("table type");
     let table = Table::new(&mut store, tbl_ty, Ref::Func(None)).expect("table");
     store.data_mut().pyodide_table = Some(table);
 

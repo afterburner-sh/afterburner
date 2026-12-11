@@ -118,7 +118,8 @@ impl Reencode for DeallocLog {
             let ma = MemArg {
                 offset: 0,
                 align: 2,
-                memory_index: 0,
+                target: wasm_encoder::MemArgTarget::Memory(0),
+                ordering: None,
             };
             // head++
             f.instruction(&Instruction::I32Const(RING as i32));
@@ -150,12 +151,14 @@ impl Reencode for DeallocLog {
             f.instruction(&Instruction::I32Load(MemArg {
                 offset: 4,
                 align: 2,
-                memory_index: 0,
+                target: wasm_encoder::MemArgTarget::Memory(0),
+                ordering: None,
             }));
             f.instruction(&Instruction::I32Store(MemArg {
                 offset: 4,
                 align: 2,
-                memory_index: 0,
+                target: wasm_encoder::MemArgTarget::Memory(0),
+                ordering: None,
             }));
             // entry.ob_refcnt = mem[obj+0]
             entry_base(&mut f);
@@ -163,12 +166,14 @@ impl Reencode for DeallocLog {
             f.instruction(&Instruction::I32Load(MemArg {
                 offset: 0,
                 align: 2,
-                memory_index: 0,
+                target: wasm_encoder::MemArgTarget::Memory(0),
+                ordering: None,
             }));
             f.instruction(&Instruction::I32Store(MemArg {
                 offset: 8,
                 align: 2,
-                memory_index: 0,
+                target: wasm_encoder::MemArgTarget::Memory(0),
+                ordering: None,
             }));
         }
 

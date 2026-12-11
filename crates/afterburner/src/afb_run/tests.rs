@@ -549,9 +549,9 @@ fn startup_floor_is_reported_only_where_there_is_one() {
 /// bundle a customer publishes is whatever `dispatch_compile` emits, so a
 /// fixture that merely resembles one would prove nothing about the shape
 /// that actually ships.
-#[cfg(feature = "bin")]
+#[cfg(feature = "compile")]
 fn compile_python_bundle(source: &str) -> Option<Vec<u8>> {
-    use crate::cli::compile::dispatch_compile;
+    use crate::compile::dispatch_compile;
     use afterburner_cloud::pkg;
 
     if !python_runtime_available() {
@@ -589,7 +589,7 @@ fn compile_python_bundle(source: &str) -> Option<Vec<u8>> {
 /// itself rather than inferred from the source path it shares code with.
 #[test]
 #[ignore = "compiles a real Pyodide bundle; needs the cached Python runtime"]
-#[cfg(feature = "bin")]
+#[cfg(feature = "compile")]
 fn python_compiled_bundle_runs_and_its_bounds_fire() {
     let Some(afb) = compile_python_bundle("print(\"hello from a compiled plugin\")\n") else {
         eprintln!("skipping: no Python runtime available");
@@ -643,7 +643,7 @@ fn python_compiled_bundle_runs_and_its_bounds_fire() {
 /// here is generous enough to boot and still far short of forever.
 #[test]
 #[ignore = "compiles a real Pyodide bundle; needs the cached Python runtime"]
-#[cfg(feature = "bin")]
+#[cfg(feature = "compile")]
 fn python_compiled_bundle_wall_clock_preempts() {
     let Some(afb) = compile_python_bundle("while True:\n pass\n") else {
         eprintln!("skipping: no Python runtime available");
@@ -680,7 +680,7 @@ fn python_compiled_bundle_wall_clock_preempts() {
 /// and not merely accepted.
 #[test]
 #[ignore = "compiles a real Pyodide bundle; needs the cached Python runtime"]
-#[cfg(feature = "bin")]
+#[cfg(feature = "compile")]
 fn python_compiled_bundle_fuel_bound_fires() {
     let Some(afb) = compile_python_bundle("while True:\n pass\n") else {
         eprintln!("skipping: no Python runtime available");

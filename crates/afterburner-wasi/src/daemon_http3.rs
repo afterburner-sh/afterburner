@@ -294,6 +294,11 @@ async fn handle_h3_request(
     let _ = stream.finish().await;
 }
 
+/// Default timeout for outbound HTTP/3 requests (30 s).
+const DEFAULT_H3_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Maximum response body accepted from an outbound HTTP/3 request (16 MiB).
+pub const MAX_H3_RESPONSE_BODY: usize = 16 * 1024 * 1024;
+
 /// Outbound HTTP/3 request - synchronous wrapper around the quinn
 /// client plus h3 client. Used by `quic.connect(...).request(...)`
 /// from JS. Returns JSON `{"status":N,"headers":{...},"body_b64":"..."}`
@@ -305,6 +310,8 @@ pub fn h3_request_sync(
     url: &str,
     method: &str,
     body: &[u8],
+    timeout: Option<std::time::Duration>,
+    max_response_bytes: usize,
 ) -> Result<String, String> {
     let runtime = daemon
         .runtime_handle()
@@ -313,8 +320,18 @@ pub fn h3_request_sync(
     let method_owned = method.to_string();
     let body_owned = body.to_vec();
     let handle = runtime.clone();
+    let effective_timeout = timeout.unwrap_or(DEFAULT_H3_REQUEST_TIMEOUT);
+    let max_bytes = max_response_bytes.min(MAX_H3_RESPONSE_BODY);
     runtime.block_on(async move {
-        h3_request_inner(&handle, &url_owned, &method_owned, &body_owned).await
+        match nuclei::time::timeout(
+            effective_timeout,
+            h3_request_inner(&handle, &url_owned, &method_owned, &body_owned, max_bytes),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err("http3 request timed out".into()),
+        }
     })
 }
 
@@ -323,11 +340,18 @@ async fn h3_request_inner(
     url: &str,
     method: &str,
     body: &[u8],
+    max_response_bytes: usize,
 ) -> Result<String, String> {
     use base64::Engine;
     use http::Uri;
 
     let uri: Uri = url.parse().map_err(|e| format!("bad url: {e}"))?;
+    if !uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+    {
+        return Err("http3: only https:// URLs are supported".into());
+    }
     let host = uri.host().ok_or("url missing host")?.to_string();
     let port = uri.port_u16().unwrap_or(443);
 
@@ -410,6 +434,12 @@ async fn h3_request_inner(
         .map_err(|e| format!("recv data: {e}"))?
     {
         let n = chunk.remaining();
+        if body_bytes.len().saturating_add(n) > max_response_bytes {
+            drive_task.abort();
+            return Err(format!(
+                "http3 response body exceeds {max_response_bytes} byte limit"
+            ));
+        }
         let bs = chunk.copy_to_bytes(n);
         body_bytes.extend_from_slice(&bs);
     }

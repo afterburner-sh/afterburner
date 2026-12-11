@@ -261,7 +261,8 @@ fn emit_local1_history(f: &mut Function) {
     let ma = wasm_encoder::MemArg {
         offset: 0,
         align: 2,
-        memory_index: 0,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
     };
     let shift = |f: &mut Function, dst: i32, src: i32| {
         f.instruction(&Instruction::I32Const(dst));
@@ -290,7 +291,8 @@ fn emit_param0_save(f: &mut Function, scratch_addr: u32, offset: u64) {
         let ma = wasm_encoder::MemArg {
             offset: 0,
             align: 2,
-            memory_index: 0,
+            target: wasm_encoder::MemArgTarget::Memory(0),
+            ordering: None,
         };
         f.instruction(&Instruction::I32Const(slot));
         f.instruction(&Instruction::LocalGet(local));
@@ -305,7 +307,8 @@ fn emit_param0_save(f: &mut Function, scratch_addr: u32, offset: u64) {
     let ma = wasm_encoder::MemArg {
         offset: 0,
         align: 2,
-        memory_index: 0,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
     };
     f.instruction(&Instruction::I32Const(0x1C0_0004));
     f.instruction(&Instruction::LocalGet(scratch_addr));
@@ -534,7 +537,8 @@ fn emit_ring_write(
     f.instruction(&Instruction::I32Load(wasm_encoder::MemArg {
         offset: 0,
         align: 2,
-        memory_index: 0,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
     }));
     f.instruction(&Instruction::LocalSet(scratch_head));
 
@@ -556,7 +560,8 @@ fn emit_ring_write(
     f.instruction(&Instruction::I32Store(wasm_encoder::MemArg {
         offset: 0,
         align: 2,
-        memory_index: 0,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
     }));
 
     // Store val at slot+4.
@@ -565,7 +570,8 @@ fn emit_ring_write(
     f.instruction(&Instruction::I32Store(wasm_encoder::MemArg {
         offset: 4,
         align: 2,
-        memory_index: 0,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
     }));
 
     // Increment head: *(RING_BASE+0) = head + 1
@@ -576,7 +582,8 @@ fn emit_ring_write(
     f.instruction(&Instruction::I32Store(wasm_encoder::MemArg {
         offset: 0,
         align: 2,
-        memory_index: 0,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
     }));
 }
 
