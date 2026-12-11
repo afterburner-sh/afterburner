@@ -546,6 +546,9 @@ pub(crate) fn map_daemon_trap(phase: &'static str, trap: wasmtime::Error) -> Aft
     if let Some(exit) = trap.downcast_ref::<I32Exit>() {
         return AfterburnerError::ProcessExit(exit.0);
     }
+    if let Some(denied) = crate::host_imports::find_process_exit_denied(&trap) {
+        return AfterburnerError::PermissionDenied(denied.to_string());
+    }
     if let Some(t) = trap.downcast_ref::<Trap>() {
         match t {
             Trap::Interrupt => return AfterburnerError::Timeout,

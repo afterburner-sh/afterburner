@@ -74,6 +74,12 @@ pub struct HostState {
     /// populated by `chamber::prepare_store` so blocking or nested-WASM
     /// host imports cannot outlive the caller's timeout.
     pub deadline: Option<Instant>,
+    /// Whether `FuelGauge::fuel` was explicitly bounded (`Some(_)`) for
+    /// this call. Distinguishes a real fuel cap from the `u64::MAX`
+    /// sentinel loaded into Wasmtime when fuel is unlimited, so nested
+    /// WebAssembly only enables coarse-grain fuel callbacks when a fuel
+    /// budget is active.
+    pub fuel_bounded: bool,
     pub limits: StoreLimits,
     /// Mirrors `FuelGauge::limiter_tripped` (set by
     /// `chamber::prepare_store` from the call's `FuelGauge`, the one
@@ -266,6 +272,7 @@ impl HostState {
             output_ceiling,
             memory_bytes,
             deadline: None,
+            fuel_bounded: false,
             limits,
             limiter_tripped: None,
             manifold,
@@ -337,6 +344,22 @@ impl HostState {
 
     pub fn limiter(&mut self) -> &mut dyn ResourceLimiter {
         self
+    }
+
+    /// Rebind this store's `WasmLoader` to the combustor's governed nested
+    /// engine and epoch clock so nested WebAssembly honors `WasmConfig`
+    /// (`spawn_epoch_ticker`, `parallel_compilation`, `ticker_governance`)
+    /// without spawning an ungoverned background thread.
+    pub(crate) fn configure_wasm_loader(
+        &mut self,
+        engine: wasmtime::Engine,
+        epoch_clock: Option<Arc<crate::chamber::EpochClock>>,
+    ) {
+        self.wasm_loader = Arc::new(crate::wasm_loader::WasmLoader::with_engine(
+            engine,
+            epoch_clock,
+            self.memory_bytes,
+        ));
     }
 
     /// Remaining wall-clock budget until [`Self::deadline`], or `None` when

@@ -2874,7 +2874,10 @@ fn wrap_crypto_signing_streaming(linker: &mut Linker<HostState>) -> Result<(), A
                     None => return 0,
                 };
                 if !caller.data().manifold.crypto {
-                    record(&mut caller, "crypto.createSign: permission denied");
+                    record(
+                        &mut caller,
+                        "permission denied: crypto capability not granted",
+                    );
                     return 0;
                 }
                 match caller.data().sign_handles.open(&algo) {
@@ -4440,10 +4443,37 @@ fn wrap_transpile(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError
 // ---- process.exit --------------------------------------------------
 //
 // `host_process_exit(code)` never returns - the host traps with
-// `I32Exit(code)`, which Wasmtime surfaces as a `wasmtime::Error`
-// that `map_daemon_trap` converts to `AfterburnerError::ProcessExit`.
-// wasmtime 44 host fns return `wasmtime::Result` rather than
-// `anyhow::Result`; the From impl on I32Exit covers the conversion.
+// `I32Exit(code)` (converted to `AfterburnerError::ProcessExit` in
+// daemon mode or clean/nonzero exit in one-shot mode) or with the typed
+// `ProcessExitDenied(code)` marker when `Manifold::allow_exit` is false,
+// which `chamber::fire`, `wasm_engine`, and `map_daemon_trap` unwrap into
+// a clean `AfterburnerError::PermissionDenied` without a raw wasm backtrace.
+
+/// Typed host-import error raised when a guest calls `process.exit(code)`
+/// while `Manifold::allow_exit` is `false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProcessExitDenied(pub i32);
+
+impl std::fmt::Display for ProcessExitDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "process.exit({}) is not permitted by the manifold",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ProcessExitDenied {}
+
+/// Extract a [`ProcessExitDenied`] marker from a `wasmtime::Error` chain.
+pub(crate) fn find_process_exit_denied(e: &wasmtime::Error) -> Option<ProcessExitDenied> {
+    if let Some(d) = e.downcast_ref::<ProcessExitDenied>() {
+        return Some(*d);
+    }
+    e.chain()
+        .find_map(|cause| cause.downcast_ref::<ProcessExitDenied>().copied())
+}
 
 fn wrap_process_exit(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
     linker
@@ -4452,9 +4482,21 @@ fn wrap_process_exit(linker: &mut Linker<HostState>) -> Result<(), AfterburnerEr
             "host_process_exit",
             |mut caller: Caller<'_, HostState>, code: i32| -> wasmtime::Result<()> {
                 if !caller.data().manifold.allow_exit {
-                    let msg = "permission denied: process.exit is not permitted by the manifold";
-                    caller.data_mut().last_error = msg.into();
-                    return Err(wasmtime::Error::msg(msg));
+                    // When the embedded daemon exit policy
+                    // (`set_exit_process_on_guest_exit(false)`) is active, the
+                    // host process is already protected: `ProcessExit` stops
+                    // only this shard so the embedder's supervisor can observe
+                    // `shards_alive()` drop and restart it instead of leaving
+                    // a trapped guest running half-dead.
+                    #[cfg(feature = "daemon")]
+                    if caller.data().daemon_http.is_some()
+                        && !crate::daemon_shard_pool::exit_process_on_guest_exit()
+                    {
+                        return Err(I32Exit(code).into());
+                    }
+                    let err = ProcessExitDenied(code);
+                    caller.data_mut().last_error = format!("permission denied: {err}");
+                    return Err(wasmtime::Error::new(err));
                 }
                 Err(I32Exit(code).into())
             },
@@ -6919,7 +6961,11 @@ fn wrap_wasm_loader(linker: &mut Linker<HostState>) -> Result<(), AfterburnerErr
 
 fn wasm_exec_budget(caller: &Caller<'_, HostState>) -> crate::wasm_loader::ExecBudget {
     crate::wasm_loader::ExecBudget {
-        fuel: caller.get_fuel().ok(),
+        fuel: if caller.data().fuel_bounded {
+            caller.get_fuel().ok()
+        } else {
+            None
+        },
         deadline: caller.data().deadline,
     }
 }

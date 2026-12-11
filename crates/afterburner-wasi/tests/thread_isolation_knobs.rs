@@ -71,11 +71,31 @@ fn parallel_compilation_and_epoch_ticker_are_independently_attributable() {
         combustor
             .register_precompiled(FRESH_WAT.as_bytes(), "wasm32-wasip1")
             .unwrap();
+        // Nested WebAssembly under a timeout must also spawn zero threads
+        // (no hidden `afterburner-wasm-loader-epoch` thread) and compile
+        // single-threaded when `parallel_compilation(false)` is set.
+        let id = combustor
+            .ignite(
+                r#"module.exports = () => {
+                    const wasm = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,7,5,1,1,102,0,0,10,6,1,4,0,65,42,11]);
+                    const inst = new WebAssembly.Instance(new WebAssembly.Module(wasm));
+                    return inst.exports.f();
+                };"#,
+            )
+            .unwrap();
+        let limits = afterburner_core::FuelGauge {
+            timeout_ms: Some(5_000),
+            ..afterburner_core::FuelGauge::default()
+        };
+        let out = combustor
+            .thrust(&id, &serde_json::json!(null), &limits)
+            .unwrap();
+        assert_eq!(out, serde_json::json!(42));
         assert_eq!(
             thread_count(),
             baseline,
-            "parallel_compilation(false) + spawn_epoch_ticker(false) must add zero threads; \
-             names={:?}",
+            "parallel_compilation(false) + spawn_epoch_ticker(false) must add zero threads \
+             even after nested WebAssembly under timeout_ms; names={:?}",
             thread_names()
         );
     }

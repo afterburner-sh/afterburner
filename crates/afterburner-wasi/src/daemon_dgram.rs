@@ -39,7 +39,7 @@
 
 use crate::daemon_net::spawn_abortable;
 use crate::daemon_net_gate::{listen_port_allowed, net_outbound_allowed};
-use afterburner_core::Manifold;
+use afterburner_core::{Manifold, NetAccess};
 use kovan_channel::flavors::bounded::{
     Receiver as BoundedRx, Sender as BoundedTx, channel as bounded_channel,
 };
@@ -177,7 +177,14 @@ impl DaemonDgram {
     /// Returns the new `socket_id` (≥1) on success or one of [`errors`]
     /// on Manifold rejection / bind failure.
     pub fn bind(self: &Arc<Self>, host: &str, port: u16, last_error: &mut String) -> i32 {
-        if !listen_port_allowed(&self.manifold.listen, port) {
+        // Outbound UDP (`dgram.Socket.prototype.send` on an unbound socket)
+        // implicitly binds an ephemeral local port (`port == 0`). Allow an
+        // ephemeral port-0 bind when the manifold grants outbound raw net
+        // (`NetAccess::OutboundFull`) even without an inbound `listen` grant;
+        // explicit non-zero port binds remain strictly gated on `listen`.
+        let ephemeral_for_outbound =
+            port == 0 && matches!(self.manifold.net, NetAccess::OutboundFull(_));
+        if !listen_port_allowed(&self.manifold.listen, port) && !ephemeral_for_outbound {
             *last_error = format!(
                 "permission denied: dgram.bind on port {port} is not granted by the manifold"
             );
@@ -384,5 +391,85 @@ fn io_error_code(e: &std::io::Error) -> &'static str {
         Interrupted => "EINTR",
         PermissionDenied => "EACCES",
         _ => "EOTHER",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use afterburner_core::ListenAccess;
+
+    #[test]
+    fn outbound_net_without_listen_allows_ephemeral_bind_and_send_but_denies_explicit_port() {
+        let rt = nuclei::Runtime::new().expect("nuclei runtime");
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .expect("set_read_timeout");
+        let recv_port = receiver.local_addr().unwrap().port();
+
+        let mut m = Manifold::sealed();
+        m.net = NetAccess::OutboundFull(Some(vec![format!("127.0.0.1:{recv_port}")]));
+        m.listen = ListenAccess::None;
+
+        let dgram = DaemonDgram::new(rt.handle(), m);
+        let mut last_err = String::new();
+
+        // Explicit non-zero port bind must still be denied without a listen grant.
+        let denied_explicit = dgram.bind("127.0.0.1", 49152, &mut last_err);
+        assert_eq!(
+            denied_explicit,
+            errors::E_PERMISSION,
+            "explicit port bind must be denied without listen grant; err={last_err}"
+        );
+
+        // Ephemeral bind(0) for outbound send must succeed under OutboundFull.
+        last_err.clear();
+        let sock_id = dgram.bind("0.0.0.0", 0, &mut last_err);
+        assert!(
+            sock_id > 0,
+            "ephemeral bind(0) should succeed with OutboundFull even when listen=None; rc={sock_id}, err={last_err}"
+        );
+
+        // Sending to the allow-listed target succeeds and delivers the packet.
+        let sent = dgram.send(sock_id, "127.0.0.1", recv_port, b"ping-udp", &mut last_err);
+        assert_eq!(sent, 8, "send should succeed; err={last_err}");
+        let mut buf = [0u8; 32];
+        let (n, _) = receiver.recv_from(&mut buf).expect("recv datagram");
+        assert_eq!(&buf[..n], b"ping-udp");
+
+        // Sending to a non-allow-listed port is still denied.
+        let other_port = if recv_port == 65535 {
+            65534
+        } else {
+            recv_port + 1
+        };
+        let denied_send = dgram.send(sock_id, "127.0.0.1", other_port, b"nope", &mut last_err);
+        assert_eq!(denied_send, errors::E_PERMISSION);
+
+        dgram.close(sock_id);
+        rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn sealed_and_outbound_http_deny_ephemeral_bind() {
+        let rt = nuclei::Runtime::new().expect("nuclei runtime");
+        let mut last_err = String::new();
+
+        let sealed = DaemonDgram::new(rt.handle(), Manifold::sealed());
+        assert_eq!(
+            sealed.bind("0.0.0.0", 0, &mut last_err),
+            errors::E_PERMISSION
+        );
+
+        let mut http_only = Manifold::sealed();
+        http_only.net = NetAccess::OutboundHttp(None);
+        let dgram_http = DaemonDgram::new(rt.handle(), http_only);
+        assert_eq!(
+            dgram_http.bind("0.0.0.0", 0, &mut last_err),
+            errors::E_PERMISSION
+        );
+
+        rt.shutdown_timeout(std::time::Duration::from_secs(2));
     }
 }

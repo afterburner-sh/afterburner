@@ -203,16 +203,55 @@ impl ResourceLimiter for AggregateLimiter {
     }
 }
 
-/// Per-sub-store data carrying the shared aggregate `ResourceLimiter`.
+/// Coarse-grain fuel charged to the outer `FuelGauge` on each epoch tick
+/// (10 ms) when nested WebAssembly runs under a bounded `FuelGauge::fuel`.
+/// Using epoch callbacks instead of per-basic-block `consume_fuel` keeps tight
+/// nested loops near native speed while still bounding CPU work deterministically.
+const FUEL_PER_EPOCH_TICK: u64 = 10_000_000;
+
+/// Minimum fuel charged per nested WebAssembly call when `FuelGauge::fuel` is
+/// bounded, so tight JS loops invoking short-lived nested exports also drain
+/// the outer fuel budget even when each call completes before an epoch tick.
+const MIN_CALL_FUEL: u64 = 1_000;
+
+/// Per-sub-store data carrying the shared aggregate `ResourceLimiter` and the
+/// coarse-grain fuel accumulated by the epoch deadline callback.
 struct SubStoreData {
     limits: AggregateLimiter,
+    fuel_charged: u64,
 }
 
-/// Per-WASI-sub-store data carrying both the WASI preview1 context and
-/// the shared aggregate `ResourceLimiter`.
+/// Per-WASI-sub-store data carrying the WASI preview1 context, the shared
+/// aggregate `ResourceLimiter`, and coarse-grain fuel accumulation.
 struct WasiSubStoreData {
     wasi: afterburner_wasi_host::p1::WasiP1Ctx,
     limits: AggregateLimiter,
+    fuel_charged: u64,
+}
+
+trait HasFuelCharge {
+    fn fuel_charged(&self) -> u64;
+    fn fuel_charged_mut(&mut self) -> &mut u64;
+}
+
+impl HasFuelCharge for SubStoreData {
+    fn fuel_charged(&self) -> u64 {
+        self.fuel_charged
+    }
+
+    fn fuel_charged_mut(&mut self) -> &mut u64 {
+        &mut self.fuel_charged
+    }
+}
+
+impl HasFuelCharge for WasiSubStoreData {
+    fn fuel_charged(&self) -> u64 {
+        self.fuel_charged
+    }
+
+    fn fuel_charged_mut(&mut self) -> &mut u64 {
+        &mut self.fuel_charged
+    }
 }
 
 /// Compiled-module entry kept in the registry. `Module` is a
@@ -262,6 +301,10 @@ pub struct ImportInfo {
 
 pub struct WasmLoader {
     engine: Engine,
+    /// Shared epoch clock owned by the parent `WasmCombustor`'s governed
+    /// ticker (when `spawn_epoch_ticker` is enabled). `None` when the embedder
+    /// drives epochs itself or when constructed standalone.
+    epoch_clock: Option<Arc<crate::chamber::EpochClock>>,
     max_memory_bytes: usize,
     /// Shared aggregate linear-memory byte counter enforced across every
     /// sub-Store (instances, WASI runs, and standalone memories).
@@ -317,53 +360,93 @@ impl std::fmt::Debug for WasmLoader {
     }
 }
 
-/// Process-global wasmtime Engine, shared by every `WasmLoader`. Configured
-/// with `consume_fuel(true)` and `epoch_interruption(true)` so nested WASM
-/// execution honors the outer `FuelGauge` fuel and timeout budgets.
+/// Process-global fallback wasmtime Engine used only when `WasmLoader::new` or
+/// `WasmLoader::with_max_memory` is called standalone (outside `WasmCombustor`).
+/// Uses epoch interruption only (no per-basic-block `consume_fuel`) and never
+/// spawns a background thread.
 static SHARED_ENGINE: OnceLock<Engine> = OnceLock::new();
 
-/// Lazily-started epoch ticker for `SHARED_ENGINE`. Only spawned on the
-/// first nested-WASM invocation that carries a wall-clock `deadline`, so
-/// callers that never run nested WASM under a timeout spawn zero extra
-/// threads.
-static SHARED_EPOCH_CLOCK: OnceLock<Arc<crate::chamber::EpochClock>> = OnceLock::new();
-
-fn shared_epoch_clock(engine: &Engine) -> &'static Arc<crate::chamber::EpochClock> {
-    SHARED_EPOCH_CLOCK.get_or_init(|| {
-        let clock = Arc::new(crate::chamber::EpochClock::new(Instant::now()));
-        let ticker_engine = engine.clone();
-        let ticker_clock = Arc::clone(&clock);
-        let _ = std::thread::Builder::new()
-            .name("afterburner-wasm-loader-epoch".into())
-            .spawn(move || {
-                crate::chamber::run_epoch_ticker(&ticker_engine, ticker_clock, || true);
-            });
-        clock
-    })
+fn shared_default_engine() -> Engine {
+    SHARED_ENGINE
+        .get_or_init(|| {
+            let mut cfg = crate::wasm_engine::base_config();
+            // Epoch interruption only (no `consume_fuel`) keeps tight nested
+            // loops near native speed; `wasm_threads(false)` matches
+            // `wasm_engine.rs` so shared memories cannot bypass `ResourceLimiter`
+            // and `memory.atomic.wait` cannot bypass epoch deadlines.
+            cfg.epoch_interruption(true)
+                .cranelift_opt_level(wasmtime::OptLevel::Speed)
+                .wasm_threads(false);
+            Engine::new(&cfg).expect("wasmtime engine with base config and epoch interruption")
+        })
+        .clone()
 }
 
-fn arm_store_budget<T>(engine: &Engine, store: &mut Store<T>, budget: ExecBudget) -> Result<u64> {
-    let initial_fuel = budget.fuel.unwrap_or(u64::MAX);
-    store
-        .set_fuel(initial_fuel)
-        .map_err(|e| AfterburnerError::Engine(format!("sub-store set_fuel: {e}")))?;
+fn arm_store_budget<T: HasFuelCharge + 'static>(
+    store: &mut Store<T>,
+    epoch_clock: Option<&crate::chamber::EpochClock>,
+    budget: ExecBudget,
+) -> Result<()> {
+    *store.data_mut().fuel_charged_mut() = 0;
+
+    if let Some(fuel_budget) = budget.fuel {
+        if fuel_budget == 0 {
+            return Err(AfterburnerError::FuelExhausted);
+        }
+        let deadline_info = if let Some(deadline) = budget.deadline {
+            let now = Instant::now();
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                return Err(AfterburnerError::Timeout);
+            }
+            let max_ticks = crate::chamber::deadline_ticks(epoch_clock, remaining, now);
+            Some((deadline, max_ticks))
+        } else {
+            None
+        };
+        let has_clock = epoch_clock.is_some();
+        let mut ticks_seen: u64 = 0;
+        store.set_epoch_deadline(1);
+        store.epoch_deadline_callback(move |mut ctx| {
+            ticks_seen = ticks_seen.saturating_add(1);
+            if let Some((deadline, max_ticks)) = deadline_info
+                && ((has_clock && Instant::now() >= deadline)
+                    || (!has_clock && ticks_seen >= max_ticks))
+            {
+                return Err(Trap::Interrupt.into());
+            }
+            let charged = ctx.data_mut().fuel_charged_mut();
+            *charged = charged.saturating_add(FUEL_PER_EPOCH_TICK);
+            if *charged >= fuel_budget {
+                *charged = fuel_budget;
+                return Err(Trap::OutOfFuel.into());
+            }
+            Ok(wasmtime::UpdateDeadline::Continue(1))
+        });
+        return Ok(());
+    }
+
+    // No fuel bound: reset to plain trap-on-deadline (zero callback overhead).
+    store.epoch_deadline_trap();
     if let Some(deadline) = budget.deadline {
         let now = Instant::now();
         let remaining = deadline.saturating_duration_since(now);
         if remaining.is_zero() {
             return Err(AfterburnerError::Timeout);
         }
-        let clock = shared_epoch_clock(engine);
-        let ticks = crate::chamber::deadline_ticks(Some(clock), remaining, now);
+        let ticks = crate::chamber::deadline_ticks(epoch_clock, remaining, now);
         store.set_epoch_deadline(ticks);
     } else {
         store.set_epoch_deadline(u64::MAX / 2);
     }
-    Ok(initial_fuel)
+    Ok(())
 }
 
-fn consumed_fuel<T>(store: &Store<T>, initial_fuel: u64) -> u64 {
-    initial_fuel.saturating_sub(store.get_fuel().unwrap_or(0))
+fn consumed_fuel<T: HasFuelCharge>(store: &Store<T>, budget: ExecBudget) -> u64 {
+    let Some(limit) = budget.fuel else {
+        return 0;
+    };
+    store.data().fuel_charged().max(MIN_CALL_FUEL).min(limit)
 }
 
 fn find_trap(e: &wasmtime::Error) -> Option<Trap> {
@@ -402,19 +485,18 @@ impl WasmLoader {
     }
 
     pub fn with_max_memory(memory_bytes: Option<usize>) -> Self {
-        let engine = SHARED_ENGINE
-            .get_or_init(|| {
-                let mut cfg = crate::wasm_engine::base_config();
-                // Disable wasm_threads (matching wasm_engine.rs) so shared
-                // memories cannot skip ResourceLimiter and memory.atomic.wait
-                // cannot bypass epoch deadlines.
-                cfg.consume_fuel(true)
-                    .epoch_interruption(true)
-                    .wasm_threads(false);
-                Engine::new(&cfg)
-                    .expect("wasmtime engine with base config, fuel, and epoch interruption")
-            })
-            .clone();
+        Self::with_engine(shared_default_engine(), None, memory_bytes)
+    }
+
+    /// Construct a `WasmLoader` bound to an existing `Engine` and optional
+    /// [`crate::chamber::EpochClock`] (used by `WasmCombustor` so nested
+    /// modules inherit `WasmConfig::parallel_compilation`,
+    /// `spawn_epoch_ticker`, and `ticker_governance`).
+    pub(crate) fn with_engine(
+        engine: Engine,
+        epoch_clock: Option<Arc<crate::chamber::EpochClock>>,
+        memory_bytes: Option<usize>,
+    ) -> Self {
         Self {
             standalone: Arc::new(StandaloneRegistry {
                 next_id: AtomicU64::new(1),
@@ -426,6 +508,7 @@ impl WasmLoader {
                 globals: HopscotchMap::new(),
             }),
             engine,
+            epoch_clock,
             max_memory_bytes: memory_bytes.unwrap_or(DEFAULT_MAX_MEMORY),
             allocated_memory_bytes: Arc::new(AtomicUsize::new(0)),
             next_module_id: AtomicU64::new(1),
@@ -435,6 +518,12 @@ impl WasmLoader {
             modules: HopscotchMap::new(),
             instances: HopscotchMap::new(),
         }
+    }
+
+    /// The `Engine` used to compile and execute nested WebAssembly modules.
+    /// Callers driving epochs manually can call `loader.engine().increment_epoch()`.
+    pub fn engine(&self) -> &Engine {
+        &self.engine
     }
 
     fn new_aggregate_limiter(&self) -> AggregateLimiter {
@@ -449,10 +538,10 @@ impl WasmLoader {
             &self.engine,
             SubStoreData {
                 limits: self.new_aggregate_limiter(),
+                fuel_charged: 0,
             },
         );
         store.limiter(|s| &mut s.limits);
-        let _ = store.set_fuel(u64::MAX);
         store.set_epoch_deadline(u64::MAX / 2);
         store
     }
@@ -576,19 +665,16 @@ impl WasmLoader {
         }
 
         let mut store = self.new_sub_store();
-        let initial_fuel = match arm_store_budget(&self.engine, &mut store, budget) {
-            Ok(f) => f,
-            Err(e) => {
-                self.instance_count.fetch_sub(1, Ordering::AcqRel);
-                return (Err(e), 0);
-            }
-        };
+        if let Err(e) = arm_store_budget(&mut store, self.epoch_clock.as_deref(), budget) {
+            self.instance_count.fetch_sub(1, Ordering::AcqRel);
+            return (Err(e), 0);
+        }
 
         let imports: Vec<wasmtime::Extern> = Vec::new();
         let instance = match Instance::new(&mut store, &module_entry.module, &imports) {
             Ok(inst) => inst,
             Err(e) => {
-                let used = consumed_fuel(&store, initial_fuel);
+                let used = consumed_fuel(&store, budget);
                 self.instance_count.fetch_sub(1, Ordering::AcqRel);
                 let classified = classify_sub_error(e, "WebAssembly.instantiate");
                 let err = match classified {
@@ -603,7 +689,7 @@ impl WasmLoader {
                 return (Err(err), used);
             }
         };
-        let used = consumed_fuel(&store, initial_fuel);
+        let used = consumed_fuel(&store, budget);
 
         let id = self.next_instance_id.fetch_add(1, Ordering::Relaxed);
         let loaded = Arc::new(LoadedInstance {
@@ -689,15 +775,14 @@ impl WasmLoader {
             Err(e) => return (Err(e), 0),
         };
 
-        let initial_fuel = match arm_store_budget(&self.engine, &mut state.store, budget) {
-            Ok(f) => f,
-            Err(e) => return (Err(e), 0),
-        };
+        if let Err(e) = arm_store_budget(&mut state.store, self.epoch_clock.as_deref(), budget) {
+            return (Err(e), 0);
+        }
 
         let result_count = ty.results().count();
         let mut results = vec![Val::I32(0); result_count];
         let call_res = func.call(&mut state.store, &wasmtime_args, &mut results);
-        let used = consumed_fuel(&state.store, initial_fuel);
+        let used = consumed_fuel(&state.store, budget);
         match call_res {
             Ok(()) => (
                 results
@@ -1352,19 +1437,19 @@ impl WasmLoader {
             WasiSubStoreData {
                 wasi,
                 limits: self.new_aggregate_limiter(),
+                fuel_charged: 0,
             },
         );
         store.limiter(|s| &mut s.limits);
-        let initial_fuel = match arm_store_budget(&self.engine, &mut store, budget) {
-            Ok(f) => f,
-            Err(e) => return (Err(e), 0),
-        };
+        if let Err(e) = arm_store_budget(&mut store, self.epoch_clock.as_deref(), budget) {
+            return (Err(e), 0);
+        }
         let mut linker = wasmtime::Linker::<WasiSubStoreData>::new(&self.engine);
         if let Err(e) = afterburner_wasi_host::p1::add_to_linker_sync(&mut linker, |s| &mut s.wasi)
         {
             return (
                 Err(AfterburnerError::Host(format!("WASI linker: {e}"))),
-                consumed_fuel(&store, initial_fuel),
+                consumed_fuel(&store, budget),
             );
         }
         let instance = match linker.instantiate(&mut store, &module.module) {
@@ -1372,7 +1457,7 @@ impl WasmLoader {
             Err(e) => {
                 return (
                     Err(classify_sub_error(e, "WASI instantiate")),
-                    consumed_fuel(&store, initial_fuel),
+                    consumed_fuel(&store, budget),
                 );
             }
         };
@@ -1381,12 +1466,12 @@ impl WasmLoader {
             Err(e) => {
                 return (
                     Err(AfterburnerError::Host(format!("WASI: _start missing: {e}"))),
-                    consumed_fuel(&store, initial_fuel),
+                    consumed_fuel(&store, budget),
                 );
             }
         };
         let call_res = start.call(&mut store, ());
-        let used = consumed_fuel(&store, initial_fuel);
+        let used = consumed_fuel(&store, budget);
         match call_res {
             Ok(()) => (Ok(0), used),
             Err(e) => {

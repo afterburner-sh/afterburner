@@ -451,18 +451,52 @@ fn zlib_gunzip_bomb_is_rejected_cleanly() {
 #[test]
 fn process_exit_denied_when_allow_exit_is_false() {
     let c = combustor();
-    let id = c
+    for code in [0i32, 3i32] {
+        let src =
+            format!("module.exports = () => {{ process.exit({code}); return 'unreachable'; }}");
+        let id = c.ignite(&src).unwrap();
+        let err = c.thrust(&id, &json!(null), &sealed_limits()).unwrap_err();
+        match err {
+            AfterburnerError::PermissionDenied(msg) => {
+                assert_eq!(
+                    msg,
+                    format!("process.exit({code}) is not permitted by the manifold"),
+                    "unexpected PermissionDenied message for process.exit({code})"
+                );
+                assert!(
+                    !msg.contains("wasm backtrace") && !msg.contains("at wasm"),
+                    "error message must not leak raw wasm backtrace: {msg}"
+                );
+            }
+            other => panic!(
+                "expected clean AfterburnerError::PermissionDenied for process.exit({code}), got {other:?}"
+            ),
+        }
+    }
+
+    // With allow_exit: true, exit(0) succeeds cleanly and exit(3) reports the
+    // clean non-zero exit message.
+    let mut allow_exit_manifold = Manifold::sealed();
+    allow_exit_manifold.allow_exit = true;
+    let allowed_limits = FuelGauge {
+        manifold: allow_exit_manifold,
+        ..FuelGauge::default()
+    };
+    let id0 = c
         .ignite("module.exports = () => { process.exit(0); return 'unreachable'; }")
         .unwrap();
-    let err = c.thrust(&id, &json!(null), &sealed_limits()).unwrap_err();
-    match err {
+    let ok0 = c.thrust(&id0, &json!(null), &allowed_limits).unwrap();
+    assert_eq!(ok0, json!(null));
+
+    let id3 = c
+        .ignite("module.exports = () => { process.exit(3); return 'unreachable'; }")
+        .unwrap();
+    let err3 = c.thrust(&id3, &json!(null), &allowed_limits).unwrap_err();
+    match err3 {
         AfterburnerError::WasmTrap(msg) => {
-            assert!(
-                msg.to_lowercase().contains("permission denied"),
-                "expected permission denied trap, got: {msg}"
-            );
+            assert_eq!(msg, "script exited with non-zero code 3");
         }
-        other => panic!("expected WasmTrap(permission denied), got {other:?}"),
+        other => panic!("expected WasmTrap(nonzero exit 3), got {other:?}"),
     }
 }
 
@@ -475,27 +509,45 @@ fn crypto_create_sign_denied_under_sealed() {
     let c = combustor();
     let src = r#"
         module.exports = () => {
-            try {
-                const s = require('crypto').createSign('RS256');
-                return { ok: true, s: Boolean(s) };
-            } catch (e) {
-                const lastError = globalThis.__host_last_error ? globalThis.__host_last_error() : '';
-                return { ok: false, err: String(e && e.message || e), lastError };
+            const out = {};
+            for (const op of ['createSign', 'createVerify']) {
+                try {
+                    const s = require('crypto')[op]('RS256');
+                    out[op] = { ok: true, s: Boolean(s) };
+                } catch (e) {
+                    out[op] = {
+                        ok: false,
+                        err: String(e && e.message || e),
+                        code: e && e.code || null,
+                    };
+                }
             }
+            return out;
         };
     "#;
     let id = c.ignite(src).unwrap();
     let out = c.thrust(&id, &json!(null), &sealed_limits()).unwrap();
-    assert_eq!(
-        out["ok"],
-        json!(false),
-        "crypto.createSign should be denied under sealed: {out}"
-    );
-    let last_err = out["lastError"].as_str().unwrap_or("").to_lowercase();
-    assert!(
-        last_err.contains("permission denied"),
-        "expected permission denied in host lastError; got {out}"
-    );
+    for op in ["createSign", "createVerify"] {
+        assert_eq!(
+            out[op]["ok"],
+            json!(false),
+            "crypto.{op} should be denied under sealed: {out}"
+        );
+        let msg = out[op]["err"].as_str().unwrap_or("").to_lowercase();
+        assert!(
+            msg.contains("permission denied"),
+            "expected permission denied error from crypto.{op}, got: {out}"
+        );
+        assert!(
+            !msg.contains("not supported"),
+            "crypto.{op} must not report 'not supported' when denied by manifold: {out}"
+        );
+        assert_eq!(
+            out[op]["code"],
+            json!("EACCES"),
+            "expected EACCES error code on denied crypto.{op}: {out}"
+        );
+    }
 }
 
 #[test]
@@ -792,4 +844,276 @@ fn bcrypt_hash_cost_above_ceiling_returns_error_not_weakened_hash() {
         res.starts_with("__HOST_ERR__:"),
         "bcrypt.hash with cost > 14 must return error instead of silently weakening: {out}"
     );
+}
+
+// ---------------------------------------------------------------------
+// 13. Nested WASM honors spawn_epoch_ticker(false) + embedder epoch ticks
+// ---------------------------------------------------------------------
+
+#[test]
+fn nested_wasm_honors_spawn_epoch_ticker_false_and_embedder_driven_epochs() {
+    let c = std::sync::Arc::new(
+        WasmCombustor::new(WasmConfig {
+            spawn_epoch_ticker: Some(false),
+            parallel_compilation: Some(false),
+            ..Default::default()
+        })
+        .expect("combustor without epoch ticker"),
+    );
+    let bytes_js = js_byte_array(&spin_wasm());
+    let src = format!(
+        r#"
+        module.exports = () => {{
+            const mod = new WebAssembly.Module(new Uint8Array({bytes_js}));
+            const inst = new WebAssembly.Instance(mod);
+            inst.exports.spin();
+            return 'unexpected';
+        }};
+        "#
+    );
+    let id = c.ignite(&src).unwrap();
+
+    // Drive epochs from an embedder thread (simulating an embedder scheduler
+    // using `WasmCombustor::increment_epoch` with `spawn_epoch_ticker: Some(false)`).
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ticker_c = std::sync::Arc::clone(&c);
+    let ticker_done = std::sync::Arc::clone(&done);
+    let driver = std::thread::spawn(move || {
+        while !ticker_done.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            ticker_c.increment_epoch();
+        }
+    });
+
+    let limits = FuelGauge {
+        timeout_ms: Some(100),
+        manifold: Manifold::sealed(),
+        ..FuelGauge::default()
+    };
+    let start = std::time::Instant::now();
+    let err = c.thrust(&id, &json!(null), &limits).unwrap_err();
+    done.store(true, std::sync::atomic::Ordering::Release);
+    driver.join().expect("join driver");
+
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "embedder-driven epoch timeout took too long: {:?}",
+        start.elapsed()
+    );
+    assert!(
+        matches!(err, AfterburnerError::Timeout),
+        "expected Timeout from embedder-driven nested wasm epoch ticks, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------
+// 14. host_columnar_reply enforces FuelGauge::output_bytes
+// ---------------------------------------------------------------------
+
+#[test]
+fn columnar_reply_enforces_output_bytes_ceiling() {
+    use afterburner_wasi::columnar::{ColumnDtype, ColumnRef, ColumnarBatch};
+
+    let c = combustor();
+    // Emit a Float64Array of `n` elements (8 * n bytes + header).
+    let id = c
+        .ignite(
+            r#"module.exports = (batch) => {
+                const n = batch.columns.n[0];
+                const out = new Float64Array(n);
+                out[0] = 42.5;
+                return { row_count: n, columns: { v: out } };
+            };"#,
+        )
+        .unwrap();
+
+    let make_batch = |n: i32| {
+        let bytes = n.to_le_bytes().to_vec();
+        (bytes, n)
+    };
+
+    // 1. Within custom ceiling (64 KiB): 1,000 f64s (~8 KiB) succeeds.
+    let (n_small_bytes, _) = make_batch(1_000);
+    let mut small_batch = ColumnarBatch::new(1);
+    small_batch.push(ColumnRef {
+        name: "n",
+        dtype: ColumnDtype::Int32,
+        data: &n_small_bytes,
+        heap: None,
+        validity: None,
+    });
+    let small_limits = FuelGauge {
+        output_bytes: Some(64 * 1024),
+        ..FuelGauge::default()
+    };
+    let ok = c
+        .thrust_columnar(&id, &small_batch, &small_limits)
+        .expect("small columnar reply should succeed within 64 KiB ceiling");
+    assert_eq!(ok.row_count, 1_000);
+
+    // 2. Exceeding custom ceiling (64 KiB): 16,384 f64s (128 KiB) fails with OutputTooLarge.
+    let (n_over_custom_bytes, _) = make_batch(16_384);
+    let mut over_custom_batch = ColumnarBatch::new(1);
+    over_custom_batch.push(ColumnRef {
+        name: "n",
+        dtype: ColumnDtype::Int32,
+        data: &n_over_custom_bytes,
+        heap: None,
+        validity: None,
+    });
+    let err = c
+        .thrust_columnar(&id, &over_custom_batch, &small_limits)
+        .expect_err("128 KiB columnar reply should exceed 64 KiB output_bytes");
+    assert!(
+        matches!(err, AfterburnerError::OutputTooLarge { limit: 65_536 }),
+        "expected OutputTooLarge {{ limit: 65536 }}, got {err:?}"
+    );
+
+    // 3. 16 MiB output_bytes cap: 2,500,000 f64s (~20 MiB > 16,777,216 B) fails
+    //    with OutputTooLarge { limit: 16_777_216 }, and succeeds once the ceiling
+    //    is raised (e.g. default 64 MiB).
+    let cap_16mib = 16 * 1024 * 1024;
+    let (n_20mib_bytes, _) = make_batch(2_500_000);
+    let mut batch_20mib = ColumnarBatch::new(1);
+    batch_20mib.push(ColumnRef {
+        name: "n",
+        dtype: ColumnDtype::Int32,
+        data: &n_20mib_bytes,
+        heap: None,
+        validity: None,
+    });
+    let limits_16mib = FuelGauge {
+        output_bytes: Some(cap_16mib),
+        ..FuelGauge::default()
+    };
+    let err_16mib = c
+        .thrust_columnar(&id, &batch_20mib, &limits_16mib)
+        .expect_err("20 MiB columnar reply should exceed 16 MiB output_bytes");
+    assert!(
+        matches!(err_16mib, AfterburnerError::OutputTooLarge { limit } if limit == cap_16mib),
+        "expected OutputTooLarge {{ limit: {cap_16mib} }}, got {err_16mib:?}"
+    );
+
+    let ok_default = c
+        .thrust_columnar(&id, &batch_20mib, &FuelGauge::default())
+        .expect("20 MiB columnar reply should succeed under default 64 MiB output_bytes");
+    assert_eq!(ok_default.row_count, 2_500_000);
+}
+
+// ---------------------------------------------------------------------
+// 15. Abandoned crypto.createHash handles do not permanently brick createHash
+// ---------------------------------------------------------------------
+
+#[test]
+fn abandoned_create_hash_handles_beyond_cap_do_not_brick_create_hash() {
+    let c = combustor();
+    let src = r#"
+        module.exports = () => {
+            const crypto = require('crypto');
+            // Open >1024 handles without calling .digest() (abandoned handles).
+            for (let i = 0; i < 1100; i++) {
+                crypto.createHash('sha256').update('abandoned-' + i);
+            }
+            // Subsequent createHash + digest must still succeed accurately.
+            const digest = crypto.createHash('sha256').update('hello').digest('hex');
+            return { digest };
+        };
+    "#;
+    let id = c.ignite(src).unwrap();
+    let mut m = Manifold::sealed();
+    m.crypto = true;
+    let limits = FuelGauge {
+        manifold: m,
+        ..FuelGauge::default()
+    };
+    let out = c.thrust(&id, &json!(null), &limits).unwrap();
+    assert_eq!(
+        out["digest"],
+        json!("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+    );
+}
+
+// ---------------------------------------------------------------------
+// 16. Outbound UDP send works with NetAccess::OutboundFull and ListenAccess::None
+// ---------------------------------------------------------------------
+
+#[cfg(feature = "daemon")]
+#[test]
+fn daemon_outbound_udp_works_without_listen_grant() {
+    use afterburner_core::{ListenAccess, NetAccess, ScriptInvocation};
+    use afterburner_wasi::DaemonHttp;
+    use afterburner_wasi::daemon_shard_pool::{DaemonShardPool, ShardPoolConfig};
+    use afterburner_wasi::daemon_workers::WorkerConfig;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set_read_timeout");
+    let recv_port = receiver.local_addr().unwrap().port();
+
+    let rt = nuclei::Runtime::new().expect("nuclei runtime");
+    let daemon_http = DaemonHttp::with_runtime(rt.handle(), 64);
+
+    // Unbound dgram.createSocket('udp4').send(...) triggers polyfills/dgram.js's
+    // implicit `this.bind(0)`. Must succeed under OutboundFull + ListenAccess::None.
+    let source = format!(
+        r#"
+        const dgram = require('dgram');
+        const sock = dgram.createSocket('udp4');
+        sock.send('hello-outbound-udp', {recv_port}, '127.0.0.1', (err) => {{
+            if (err) console.error('send err:', err.message);
+            sock.close();
+        }});
+        "#
+    );
+
+    let combustor = WasmCombustor::new(WasmConfig::default()).expect("combustor");
+    let invocation = ScriptInvocation {
+        argv: vec!["burn".to_string(), "udp-outbound-test".to_string()],
+        env: BTreeMap::new(),
+        cwd: "/".to_string(),
+    };
+    let init_bytecode = combustor
+        .compile_daemon_init_bytecode(&source, &invocation)
+        .expect("compile daemon-init bytecode");
+
+    let mut manifold = Manifold::sealed();
+    manifold.net = NetAccess::OutboundFull(Some(vec![format!("127.0.0.1:{recv_port}")]));
+    manifold.listen = ListenAccess::None;
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let pool = DaemonShardPool::spawn(ShardPoolConfig {
+        shard_count: 1,
+        expand_only_for_http_listener: true,
+        engine: combustor.engine().clone(),
+        instance_pre: Arc::clone(combustor.instance_pre()),
+        init_bytecode: Arc::new(init_bytecode),
+        manifold,
+        state_store: Some(combustor.state_store().clone()),
+        host_context: None,
+        daemon_http: Arc::clone(&daemon_http),
+        transpile_hook: combustor.transpile_hook(),
+        worker_config: WorkerConfig::default(),
+        runtime: rt.handle(),
+        invocation,
+        shutdown: Arc::clone(&shutdown),
+        queue_depth_per_shard: None,
+        #[cfg(unix)]
+        unix_coord: None,
+    })
+    .expect("spawn shard pool");
+
+    let mut buf = [0u8; 64];
+    let (n, _) = receiver
+        .recv_from(&mut buf)
+        .expect("outbound UDP packet must arrive without a listen grant");
+    assert_eq!(&buf[..n], b"hello-outbound-udp");
+
+    shutdown.store(true, std::sync::atomic::Ordering::Release);
+    drop(pool);
+    rt.shutdown_timeout(Duration::from_secs(2));
 }
