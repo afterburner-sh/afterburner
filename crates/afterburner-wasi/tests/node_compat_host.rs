@@ -98,6 +98,7 @@ fn wasm_fs_write_outside_roots_is_rejected() {
     );
 }
 
+#[cfg(feature = "node-crypto")]
 fn fresh_rsa_keypair() -> (String, String) {
     use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
     use rsa::{RsaPrivateKey, RsaPublicKey};
@@ -109,6 +110,7 @@ fn fresh_rsa_keypair() -> (String, String) {
     (priv_pem, pub_pem)
 }
 
+#[cfg(feature = "node-crypto")]
 fn fresh_p256_keypair() -> (String, String) {
     use p256::ecdsa::{SigningKey, VerifyingKey};
     use p256::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
@@ -120,6 +122,7 @@ fn fresh_p256_keypair() -> (String, String) {
     (priv_pem, pub_pem)
 }
 
+#[cfg(feature = "node-crypto")]
 #[test]
 fn wasm_streaming_hash_matches_one_shot() {
     let src = r#"
@@ -155,6 +158,7 @@ fn wasm_streaming_hash_matches_one_shot() {
     assert_eq!(out["md5"], json!({ "equal": true, "digestLen": 32 }));
 }
 
+#[cfg(feature = "node-crypto")]
 #[test]
 fn wasm_streaming_hmac_matches_one_shot() {
     let src = r#"
@@ -211,6 +215,7 @@ fn wasm_hash_streaming_surfaces_permission_denied() {
     assert_eq!(out["code"], json!("EACCES"));
 }
 
+#[cfg(feature = "node-crypto")]
 #[test]
 fn wasm_rsa_streaming_sign_matches_one_shot() {
     // End-to-end proof of Pitfall #12 fix: streaming `createSign` must
@@ -261,6 +266,7 @@ fn wasm_rsa_streaming_sign_matches_one_shot() {
     );
 }
 
+#[cfg(feature = "node-crypto")]
 #[test]
 fn wasm_ecdsa_streaming_verify_roundtrips_one_shot() {
     let (priv_pem, pub_pem) = fresh_p256_keypair();
@@ -299,6 +305,7 @@ fn wasm_ecdsa_streaming_verify_roundtrips_one_shot() {
     );
 }
 
+#[cfg(feature = "node-crypto")]
 #[test]
 fn wasm_crypto_sha256_known_vector() {
     let src = r#"
@@ -412,6 +419,42 @@ fn wasm_fs_stream_roundtrip() {
 }
 
 #[test]
+fn wasm_crypto_random_bytes_respects_manifold_and_works_in_slim() {
+    let src_ok = r#"
+        module.exports = () => {
+            const crypto = require('crypto');
+            const a = crypto.randomBytes(16).toString('hex');
+            const b = crypto.randomBytes(16).toString('hex');
+            return { lenA: a.length, lenB: b.length, distinct: a !== b };
+        };
+    "#;
+    let mut granted = Manifold::sealed();
+    granted.crypto = true;
+    let out = run(src_ok, granted);
+    assert_eq!(
+        out,
+        json!({ "lenA": 32, "lenB": 32, "distinct": true }),
+        "randomBytes must work via getrandom even without node-crypto: {out}"
+    );
+
+    let src_denied = r#"
+        module.exports = () => {
+            try { require('crypto').randomBytes(16); return 'unexpected'; }
+            catch (e) { return e.message; }
+        };
+    "#;
+    let denied = run(src_denied, Manifold::sealed())
+        .as_str()
+        .unwrap()
+        .to_lowercase();
+    assert!(
+        denied.contains("permission denied"),
+        "expected denial under sealed manifold; got {denied}"
+    );
+}
+
+#[cfg(feature = "node-crypto")]
+#[test]
 fn wasm_aes_gcm_roundtrip() {
     let src = r#"
         module.exports = () => {
@@ -435,6 +478,7 @@ fn wasm_aes_gcm_roundtrip() {
     assert_eq!(out, json!("sandboxed"));
 }
 
+#[cfg(feature = "node-crypto")]
 #[test]
 fn wasm_pbkdf2_sync_works() {
     let src = r#"
@@ -555,6 +599,7 @@ fn wasm_create_write_stream_with_w_flag_truncates_existing_file() {
     assert_eq!(out["len"], json!(10));
 }
 
+#[cfg(feature = "node-zlib")]
 #[test]
 fn wasm_zlib_gzip_roundtrip() {
     let src = r#"

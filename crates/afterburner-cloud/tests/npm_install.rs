@@ -7,6 +7,8 @@
 //! tarball download → integrity check → extract → transitive deps →
 //! native rejection.
 
+#![cfg(feature = "registry")]
+
 use afterburner_cloud::lock::Lockfile;
 use afterburner_cloud::npm::NpmClient;
 use afterburner_mock_http::prelude::*;

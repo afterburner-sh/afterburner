@@ -46,12 +46,15 @@ pub mod python_wasm; // Python -> self-contained emscripten-pyodide .afb bundle
 mod ruby_wasm; // Ruby -> self-contained wasm32-wasip1 via wasi-vfs
 pub use ruby_wasm::{GUEST_SRC_MOUNT, gem_load_path_dirs, guest_entry_path};
 
-use afterburner_cloud::afterburner_afb::Afb;
-use afterburner_cloud::afterburner_afb::digest::{digest, hex};
-use afterburner_cloud::afterburner_afb::manifest::{DepReq, GitRef};
-use afterburner_cloud::afterburner_afb::pack::Builder;
+pub use afterburner_cloud::pkg::LocalPackage;
+
+use afterburner_afb::Afb;
+use afterburner_afb::digest::{digest, hex};
+use afterburner_afb::manifest::{DepReq, GitRef};
+use afterburner_afb::pack::Builder;
+#[cfg(feature = "compile-registry")]
 use afterburner_cloud::lock::{LOCKFILE_NAME, Lockfile};
-use afterburner_cloud::pkg::{self, LocalPackage};
+use afterburner_cloud::pkg;
 use afterburner_node_compat::PLENUM_BUNDLE;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
@@ -60,8 +63,97 @@ use std::str::FromStr;
 
 use lang::SourceLang;
 
-use super::registry::{coord_str, print_digest, transpile_ts_sources};
-use super::style;
+#[cfg(feature = "bin")]
+pub(crate) use crate::cli::style;
+
+#[cfg(not(feature = "bin"))]
+pub(crate) mod style {
+    pub fn ok(msg: &str) -> String {
+        format!("✓ {msg}")
+    }
+    pub fn accent(s: &str) -> String {
+        s.to_owned()
+    }
+    pub fn value(s: &str) -> String {
+        s.to_owned()
+    }
+    pub fn muted(s: &str) -> String {
+        s.to_owned()
+    }
+    pub fn gold(s: &str) -> String {
+        s.to_owned()
+    }
+    pub fn spin<T>(_msg: &str, f: impl FnOnce() -> T) -> T {
+        f()
+    }
+}
+
+pub(crate) fn coord_str(p: &LocalPackage) -> String {
+    format!(
+        "{}/{}@{}",
+        p.manifest.package.namespace, p.manifest.package.name, p.manifest.package.version
+    )
+}
+
+pub(crate) fn print_digest(size: u64, digest_hex: &str) {
+    println!(
+        "  {} {}  {}",
+        style::muted("digest"),
+        style::value(&format!("sha256:{digest_hex}")),
+        style::muted(&format!("({size} bytes)"))
+    );
+}
+
+pub(crate) fn transpile_ts_sources(local: &mut LocalPackage) -> Result<()> {
+    let is_ts = |p: &str| {
+        let l = p.to_ascii_lowercase();
+        l.ends_with(".ts") || l.ends_with(".tsx") || l.ends_with(".mts") || l.ends_with(".cts")
+    };
+    let has_ts_source =
+        local.sources.keys().any(|k| is_ts(k)) || is_ts(&local.manifest.package.entry);
+    if !has_ts_source {
+        return Ok(());
+    }
+    #[cfg(feature = "ts")]
+    {
+        let mut out: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for (path, bytes) in std::mem::take(&mut local.sources) {
+            if is_ts(&path) {
+                let src = std::str::from_utf8(&bytes)
+                    .with_context(|| format!("{path}: TypeScript source is not UTF-8"))?;
+                let js = crate::ts::transpile(src, Path::new(&path))
+                    .map_err(|e| anyhow::anyhow!("transpiling {path}: {e}"))?;
+                let js_path = format!(
+                    "{}.js",
+                    path.rsplit_once('.').map(|(s, _)| s).unwrap_or(&path)
+                );
+                out.insert(js_path, js.into_bytes());
+            } else {
+                out.insert(path, bytes);
+            }
+        }
+        local.sources = out;
+        // Rewrite the entry to its transpiled `.js` form.
+        if is_ts(&local.manifest.package.entry) {
+            let e = &local.manifest.package.entry;
+            local.manifest.package.entry =
+                format!("{}.js", e.rsplit_once('.').map(|(s, _)| s).unwrap_or(e));
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "ts"))]
+    {
+        let first_ts = local
+            .sources
+            .keys()
+            .find(|k| is_ts(k))
+            .map(String::as_str)
+            .unwrap_or(&local.manifest.package.entry);
+        anyhow::bail!(
+            "TypeScript source `{first_ts}` requires the `ts` cargo feature on `afterburner`"
+        )
+    }
+}
 
 /// Resolve the transitive closure of dependencies for a package.
 ///
@@ -118,7 +210,7 @@ fn resolve_one_dep(
                     depending_dir.display()
                 )
             })?;
-            super::registry::transpile_ts_sources(&mut dep_local)?;
+            transpile_ts_sources(&mut dep_local)?;
             let (dep_bytes, _) = dep_local
                 .build()
                 .with_context(|| format!("building path dep {coord:?}"))?;
@@ -136,68 +228,87 @@ fn resolve_one_dep(
         }
 
         DepReq::Pin(pin) => {
-            let hex_str = pin.trim_start_matches("sha256:").to_string();
-            let cache_path = afterburner_cloud::cache::path_for(&hex_str)
-                .with_context(|| format!("cache path for dep {coord:?}"))?;
-            if !cache_path.exists() {
+            #[cfg(not(feature = "compile-registry"))]
+            {
+                let _ = pin;
                 anyhow::bail!(
-                    "registry dep {coord:?} (pin {pin}) is not in the local cache; \
-                     run `burn install` first"
+                    "registry dep {coord:?} requires the `compile-registry` (or `bin`) feature"
                 );
             }
-            let bytes = std::fs::read(&cache_path)
-                .with_context(|| format!("reading cached dep {coord:?}"))?;
-            let dep_afb =
-                Afb::from_bytes(&bytes).with_context(|| format!("parsing cached dep {coord:?}"))?;
-            let child_deps = dep_afb.manifest.dependencies.clone();
-            resolved.insert(coord.to_string(), dep_afb);
-            for (child_coord, child_req) in &child_deps {
-                resolve_one_dep(child_coord, child_req, depending_dir, resolved, order)?;
+            #[cfg(feature = "compile-registry")]
+            {
+                let hex_str = pin.trim_start_matches("sha256:").to_string();
+                let cache_path = afterburner_cloud::cache::path_for(&hex_str)
+                    .with_context(|| format!("cache path for dep {coord:?}"))?;
+                if !cache_path.exists() {
+                    anyhow::bail!(
+                        "registry dep {coord:?} (pin {pin}) is not in the local cache; \
+                         run `burn install` first"
+                    );
+                }
+                let bytes = std::fs::read(&cache_path)
+                    .with_context(|| format!("reading cached dep {coord:?}"))?;
+                let dep_afb = Afb::from_bytes(&bytes)
+                    .with_context(|| format!("parsing cached dep {coord:?}"))?;
+                let child_deps = dep_afb.manifest.dependencies.clone();
+                resolved.insert(coord.to_string(), dep_afb);
+                for (child_coord, child_req) in &child_deps {
+                    resolve_one_dep(child_coord, child_req, depending_dir, resolved, order)?;
+                }
+                order.push(coord.to_string());
             }
-            order.push(coord.to_string());
         }
 
         DepReq::Range(_) => {
-            // Range dep: look up the resolved digest in burn.lock.
-            let lock_path = depending_dir.join(LOCKFILE_NAME);
-            let lock_text = std::fs::read_to_string(&lock_path).with_context(|| {
-                format!(
-                    "registry dep {coord:?} is a range but no {LOCKFILE_NAME} found in {}; \
-                     run `burn install` first",
-                    depending_dir.display()
-                )
-            })?;
-            let lock = Lockfile::parse(&lock_text)
-                .with_context(|| format!("parsing {LOCKFILE_NAME} for dep {coord:?}"))?;
-            let hex_str = lock
-                .packages
-                .iter()
-                .find(|p| p.name == coord)
-                .map(|p| p.digest.trim_start_matches("sha256:").to_string())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "registry dep {coord:?} not found in {LOCKFILE_NAME}; \
-                         run `burn install` first"
-                    )
-                })?;
-            let cache_path = afterburner_cloud::cache::path_for(&hex_str)
-                .with_context(|| format!("cache path for dep {coord:?}"))?;
-            if !cache_path.exists() {
+            #[cfg(not(feature = "compile-registry"))]
+            {
                 anyhow::bail!(
-                    "registry dep {coord:?} is not in the local cache \
-                     (expected sha256:{hex_str}); run `burn install` first"
+                    "registry dep {coord:?} requires the `compile-registry` (or `bin`) feature"
                 );
             }
-            let bytes = std::fs::read(&cache_path)
-                .with_context(|| format!("reading cached dep {coord:?}"))?;
-            let dep_afb =
-                Afb::from_bytes(&bytes).with_context(|| format!("parsing cached dep {coord:?}"))?;
-            let child_deps = dep_afb.manifest.dependencies.clone();
-            resolved.insert(coord.to_string(), dep_afb);
-            for (child_coord, child_req) in &child_deps {
-                resolve_one_dep(child_coord, child_req, depending_dir, resolved, order)?;
+            #[cfg(feature = "compile-registry")]
+            {
+                // Range dep: look up the resolved digest in burn.lock.
+                let lock_path = depending_dir.join(LOCKFILE_NAME);
+                let lock_text = std::fs::read_to_string(&lock_path).with_context(|| {
+                    format!(
+                        "registry dep {coord:?} is a range but no {LOCKFILE_NAME} found in {}; \
+                         run `burn install` first",
+                        depending_dir.display()
+                    )
+                })?;
+                let lock = Lockfile::parse(&lock_text)
+                    .with_context(|| format!("parsing {LOCKFILE_NAME} for dep {coord:?}"))?;
+                let hex_str = lock
+                    .packages
+                    .iter()
+                    .find(|p| p.name == coord)
+                    .map(|p| p.digest.trim_start_matches("sha256:").to_string())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "registry dep {coord:?} not found in {LOCKFILE_NAME}; \
+                             run `burn install` first"
+                        )
+                    })?;
+                let cache_path = afterburner_cloud::cache::path_for(&hex_str)
+                    .with_context(|| format!("cache path for dep {coord:?}"))?;
+                if !cache_path.exists() {
+                    anyhow::bail!(
+                        "registry dep {coord:?} is not in the local cache \
+                         (expected sha256:{hex_str}); run `burn install` first"
+                    );
+                }
+                let bytes = std::fs::read(&cache_path)
+                    .with_context(|| format!("reading cached dep {coord:?}"))?;
+                let dep_afb = Afb::from_bytes(&bytes)
+                    .with_context(|| format!("parsing cached dep {coord:?}"))?;
+                let child_deps = dep_afb.manifest.dependencies.clone();
+                resolved.insert(coord.to_string(), dep_afb);
+                for (child_coord, child_req) in &child_deps {
+                    resolve_one_dep(child_coord, child_req, depending_dir, resolved, order)?;
+                }
+                order.push(coord.to_string());
             }
-            order.push(coord.to_string());
         }
 
         DepReq::Git { url, reference } => {
@@ -258,7 +369,7 @@ fn resolve_one_dep(
             let mut dep_local = pkg::LocalPackage::load(&git_cache).with_context(|| {
                 format!("loading git dep {coord:?} from {}", git_cache.display())
             })?;
-            super::registry::transpile_ts_sources(&mut dep_local)?;
+            transpile_ts_sources(&mut dep_local)?;
             let (dep_bytes, _) = dep_local
                 .build()
                 .with_context(|| format!("building git dep {coord:?}"))?;
@@ -279,16 +390,14 @@ fn resolve_one_dep(
 /// `burn package --compile`/`--wasm-only`.
 ///
 /// Reads `[package] language` from `local.manifest` and dispatches:
-/// - JS/TS: transpile TS (no-op for plain JS), then the Javy path
-///   (source + precompiled WASM).
-/// - Python/Ruby: pack the `source/` tree as-is (no precompiled WASM) - the
-///   bundled CPython / CRuby interpreter runs the source at `burn run` time.
+/// - JS/TS: transpile TS (no-op for plain JS; requires the `ts` feature for TS),
+///   then the Javy path (source + precompiled WASM).
+/// - Python: compile to a self-contained emscripten-pyodide `.afb` bundle.
+/// - Ruby: compile to a self-contained `wasm32-wasip1` via wasi-vfs.
 /// - Rust/Go/C/C++: native toolchain -> WASM -> `.afb`.
 ///
 /// `wasm_only` controls whether source members are included in the output
 /// `.afb`. Pass `true` for `--wasm-only` (FullWasm mode), `false` otherwise.
-/// `--wasm-only` is rejected for Python/Ruby: an interpreted package has no
-/// WASM artifact to ship, so dropping the source would leave nothing runnable.
 pub fn dispatch_compile(
     dir: &Path,
     mut local: pkg::LocalPackage,
@@ -298,66 +407,37 @@ pub fn dispatch_compile(
     let lang = SourceLang::from_str(&local.manifest.package.language)
         .with_context(|| format!("invalid [package] language in {}/afb.toml", dir.display()))?;
 
-    if lang.is_js_family() {
-        transpile_ts_sources(&mut local)?;
-        compile_with_local_package(local, out_path, wasm_only)
-    } else if lang == SourceLang::Ruby {
-        // Ruby: compile to a self-contained wasm32-wasip1 via wasi-vfs.
-        // The stock ruby.wasm + the package's source/gems are embedded in the VFS.
-        let pkg_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        ruby_wasm::compile_ruby_to_wasm(local, &pkg_dir, out_path, wasm_only)
-    } else if lang == SourceLang::Python {
-        // Python: compile to a self-contained emscripten-pyodide .afb bundle.
-        // The bundle carries CPython.wasm + stdlib + pip wheels + source so
-        // burn run executes it standalone with no re-fetch and no env vars.
-        let pkg_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        python_wasm::compile_python_to_wasm(local, &pkg_dir, out_path, wasm_only)
-    } else if lang.is_interpretable() {
-        // Other interpreted languages: shipped as source (currently no members
-        // of this branch remain since Python is handled above).
-        if wasm_only {
-            anyhow::bail!(
-                "a {lang_name} package is interpreted (it ships as source and runs on the \
-                 bundled runtime); there is no WASM artifact, so `--wasm-only` is not \
-                 applicable. Use `burn compile` (source `.afb`) instead.",
-                lang_name = format!("{lang:?}").to_lowercase(),
-            );
+    match lang {
+        SourceLang::Js | SourceLang::Ts => {
+            #[cfg(not(feature = "ts"))]
+            if lang == SourceLang::Ts {
+                anyhow::bail!(
+                    "compiling TypeScript packages (`[package] language = {:?}`) requires the `ts` cargo feature on `afterburner`",
+                    local.manifest.package.language
+                );
+            }
+            transpile_ts_sources(&mut local)?;
+            compile_with_local_package(local, out_path, wasm_only)
         }
-        pack_source_afb(local, out_path)
-    } else {
-        let entry = local.manifest.package.entry.clone();
-        let pkg_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        compile_native_to_afb(local, lang, &pkg_dir, &entry, out_path, wasm_only)
+        SourceLang::Ruby => {
+            // Ruby: compile to a self-contained wasm32-wasip1 via wasi-vfs.
+            // The stock ruby.wasm + the package's source/gems are embedded in the VFS.
+            let pkg_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+            ruby_wasm::compile_ruby_to_wasm(local, &pkg_dir, out_path, wasm_only)
+        }
+        SourceLang::Python => {
+            // Python: compile to a self-contained emscripten-pyodide .afb bundle.
+            // The bundle carries CPython.wasm + stdlib + pip wheels + source so
+            // burn run executes it standalone with no re-fetch and no env vars.
+            let pkg_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+            python_wasm::compile_python_to_wasm(local, &pkg_dir, out_path, wasm_only)
+        }
+        SourceLang::Rust | SourceLang::Go | SourceLang::C | SourceLang::Cpp => {
+            let entry = local.manifest.package.entry.clone();
+            let pkg_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+            compile_native_to_afb(local, lang, &pkg_dir, &entry, out_path, wasm_only)
+        }
     }
-}
-
-/// Pack an interpreted-language package (Python / Ruby) into a source `.afb`.
-///
-/// Mirrors the JS/TS source-`.afb` path: the `source/` tree (entry + sibling
-/// modules), `afb.toml` (carrying `[package] language = python|ruby`), and
-/// `manifold.json` are packed through the one canonical codec
-/// ([`pkg::LocalPackage::build`] -> [`afterburner_afb::pack::Builder`]), so the
-/// artifact is byte-identical to one `burn package` would emit and to the
-/// registry tooling. No `precompiled/*` member is added: `burn run <pkg.afb>`
-/// unpacks the source and runs it on the bundled CPython / CRuby interpreter.
-fn pack_source_afb(local: LocalPackage, out_path: &Path) -> Result<()> {
-    let coord = coord_str(&local);
-    let (bytes, d) =
-        style::spin("packing source", || local.build()).context("building source .afb")?;
-    std::fs::write(out_path, &bytes).with_context(|| format!("writing {}", out_path.display()))?;
-    println!(
-        "{} {} {}",
-        style::ok("packaged"),
-        style::accent(&coord),
-        style::gold("(source)")
-    );
-    print_digest(bytes.len() as u64, &hex(&d));
-    println!(
-        "  {} {}",
-        style::muted("->"),
-        style::value(&out_path.display().to_string())
-    );
-    Ok(())
 }
 
 /// `burn compile [dir] -o <out>` entry point.
@@ -1274,5 +1354,61 @@ mod columnar_harness_tests {
             "an Array of strings is a Utf8 result column"
         );
         assert!(h.contains("heap_off"), "long values must spill to a heap");
+    }
+}
+
+#[cfg(all(test, not(feature = "ts")))]
+mod no_ts_compile_tests {
+    use super::*;
+    use afterburner_core::Manifold;
+
+    fn make_pkg(language: &str, entry: &str, body: &str) -> (tempfile::TempDir, LocalPackage) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("source")).expect("mkdir");
+        std::fs::write(root.join(entry), body).expect("write entry");
+        std::fs::write(
+            root.join("afb.toml"),
+            format!(
+                "[format]\nversion = \"1.0\"\n\n[package]\nname = \"tsplug\"\n\
+                 namespace = \"acme\"\nversion = \"0.1.0\"\nlanguage = \"{language}\"\n\
+                 entry = \"{entry}\"\n\n[runtime]\nmin = \"{}\"\n",
+                afterburner_core::VERSION
+            ),
+        )
+        .expect("write afb.toml");
+        std::fs::write(
+            root.join("manifold.json"),
+            serde_json::to_vec(&Manifold::sealed()).expect("encode manifold"),
+        )
+        .expect("write manifold.json");
+        let local = pkg::LocalPackage::load(root).expect("load local package");
+        (dir, local)
+    }
+
+    #[test]
+    fn dispatch_compile_rejects_ts_language_without_ts_feature() {
+        let (dir, local) = make_pkg("ts", "source/main.ts", "export const x: number = 1;\n");
+        let out = dir.path().join("out.afb");
+        let err = dispatch_compile(dir.path(), local, &out, false).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("`ts`") && msg.contains("TypeScript"),
+            "expected error naming missing `ts` feature, got: {msg}"
+        );
+        assert!(!out.exists(), "must not emit an .afb artifact on error");
+    }
+
+    #[test]
+    fn transpile_ts_sources_rejects_ts_and_tsx_files_without_ts_feature() {
+        for entry in ["source/helper.ts", "source/view.tsx"] {
+            let (_dir, mut local) = make_pkg("js", entry, "const x: number = 1;\n");
+            let err = transpile_ts_sources(&mut local).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("`ts`") && msg.contains(entry),
+                "expected error naming `{entry}` and `ts` feature, got: {msg}"
+            );
+        }
     }
 }

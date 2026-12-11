@@ -1,3 +1,5 @@
+#![cfg(feature = "registry")]
+
 use afterburner_cloud::{CloudError, RegistryClient, cache};
 use afterburner_mock_http::prelude::*;
 use serde_json::json;

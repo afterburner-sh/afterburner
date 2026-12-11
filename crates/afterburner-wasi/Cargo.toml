@@ -14,7 +14,20 @@ readme.workspace = true
 description = "Afterburner WASM engine — Wasmtime + QuickJS sandbox"
 
 [features]
-default = []
+# Default enables the full Node.js built-in host shims (`node:crypto`,
+# `node:dns`, `node:zlib`) and WAT text-format parsing (`wat`). Embedders that
+# only run sealed JS or precompiled binary WASI/Python/Ruby packages can
+# disable default features to omit the RustCrypto, hickory-resolver,
+# brotli/zstd/flate2 Node shims, and the `wat` parser.
+default = ["node-compat", "wat"]
+node-compat = ["node-crypto", "node-dns", "node-zlib"]
+node-crypto = ["afterburner-node-compat/crypto"]
+node-dns = ["afterburner-node-compat/dns"]
+node-zlib = ["afterburner-node-compat/zlib"]
+# WebAssembly Text Format (WAT) input support in `EmbedderVm::compile` and
+# `register_precompiled`. On in `default` for API backwards compatibility; off
+# in slim embedder builds that only load binary `.wasm`.
+wat = ["wasmtime/wat"]
 # Embed the Python core (the exnref main wasm + the stdlib zip, ~10.6 MiB) into
 # the binary via `include_bytes!`, so basic Python runs OFFLINE with zero
 # download even on a cold `~/.burn`. The build script fetches + exnref-translates
@@ -79,7 +92,7 @@ afterburner-core.workspace = true
 # `afterburner-afb`'s own Cargo.toml.
 afterburner-afb.workspace = true
 wasmtime.workspace = true
-afterburner-wasi-host = { workspace = true, features = ["p1"] }
+afterburner-wasi-host = { workspace = true, default-features = false, features = ["p1"] }
 nuclei = { workspace = true }
 futures = { workspace = true }
 serde.workspace = true
@@ -89,7 +102,7 @@ kovan-channel.workspace = true
 anyhow.workspace = true
 tempfile.workspace = true
 fastrace.workspace = true
-afterburner-node-compat.workspace = true
+afterburner-node-compat = { workspace = true, default-features = false }
 hex.workspace = true
 base64.workspace = true
 getrandom.workspace = true
@@ -160,6 +173,7 @@ rand.workspace = true
 # Compile WAT (WebAssembly text format) to bytes inside tests so we
 # don't have to hand-encode binary fixtures.
 wat.workspace = true
+wasmtime = { version = "49", default-features = false, features = ["wat"] }
 # B7 tls -- generate self-signed certs in unit tests for the
 # server-config builder.
 rcgen = { workspace = true }

@@ -35,7 +35,7 @@ pub enum Mode {
     /// rquickjs FFI - trusted code, sub-microsecond startup.
     Native,
     /// Wasmtime + QuickJS plugin - untrusted code, sandbox + capability gates.
-    #[cfg(feature = "wasm")]
+    #[cfg(feature = "wasm-slim")]
     Wasm,
     /// First call native, background-compile to WASM, subsequent calls WASM.
     #[cfg(feature = "adaptive")]
@@ -50,20 +50,26 @@ impl Default for Mode {
         {
             Mode::Adaptive
         }
-        #[cfg(all(feature = "wasm", not(feature = "adaptive")))]
+        #[cfg(all(feature = "wasm-slim", not(feature = "adaptive")))]
         {
             Mode::Wasm
         }
-        #[cfg(all(not(feature = "wasm"), not(feature = "adaptive"), feature = "native"))]
+        #[cfg(all(
+            not(feature = "wasm-slim"),
+            not(feature = "adaptive"),
+            feature = "native"
+        ))]
         {
             Mode::Native
         }
         #[cfg(all(
-            not(feature = "wasm"),
+            not(feature = "wasm-slim"),
             not(feature = "adaptive"),
             not(feature = "native")
         ))]
-        compile_error!("afterburner requires at least one of the features: wasm, native, adaptive");
+        compile_error!(
+            "afterburner requires at least one of the features: wasm, wasm-slim, native, adaptive"
+        );
     }
 }
 
@@ -398,8 +404,8 @@ impl Afterburner {
     ///   submitter parallelism comes from the caller fanning out N
     ///   threads, not from the worker pool).
     ///
-    /// Available only when the `wasm` feature is enabled.
-    #[cfg(feature = "wasm")]
+    /// Available only when the `wasm` or `wasm-slim` feature is enabled.
+    #[cfg(feature = "wasm-slim")]
     pub fn run_columnar(
         &self,
         id: &ScriptId,
@@ -410,7 +416,7 @@ impl Afterburner {
 
     /// Like [`run_columnar`](Self::run_columnar) but with explicit
     /// per-call limits.
-    #[cfg(feature = "wasm")]
+    #[cfg(feature = "wasm-slim")]
     pub fn run_columnar_with(
         &self,
         id: &ScriptId,
@@ -427,7 +433,7 @@ impl Afterburner {
     /// column - see [`afterburner_wasi::encode_batch_with_constants`] and
     /// [`afterburner_wasi::ConstantColumnRef`]. `constants: &[]` behaves
     /// identically to [`run_columnar_with`](Self::run_columnar_with).
-    #[cfg(feature = "wasm")]
+    #[cfg(feature = "wasm-slim")]
     pub fn run_columnar_with_constants(
         &self,
         id: &ScriptId,
@@ -449,7 +455,7 @@ impl Afterburner {
     /// Same contract as [`afterburner_wasi::encode_batch_ptr_slots`]: every
     /// long slot's embedded pointer must be valid for reads of its `len`
     /// bytes for the duration of this call.
-    #[cfg(feature = "wasm")]
+    #[cfg(feature = "wasm-slim")]
     pub unsafe fn run_columnar_ptr_slots(
         &self,
         id: &ScriptId,
@@ -466,7 +472,7 @@ impl Afterburner {
     /// reply. Keeps the `EngineHolder` match in exactly one place so the
     /// three encode-side entry points can never drift on how the bytes
     /// reach the engine.
-    #[cfg(feature = "wasm")]
+    #[cfg(feature = "wasm-slim")]
     fn dispatch_columnar_bytes(
         &self,
         id: &ScriptId,
@@ -947,7 +953,7 @@ fn build_combustor(
 ) -> Result<Box<dyn Combustor>> {
     match mode {
         Mode::Native => build_native(state_store, host_context),
-        #[cfg(feature = "wasm")]
+        #[cfg(feature = "wasm-slim")]
         Mode::Wasm => build_wasm(state_store, host_context, compile_cache_dir),
         #[cfg(feature = "adaptive")]
         Mode::Adaptive => build_adaptive(state_store, host_context, compile_cache_dir),
@@ -976,7 +982,7 @@ fn build_native(
     ))
 }
 
-#[cfg(feature = "wasm")]
+#[cfg(feature = "wasm-slim")]
 fn build_wasm(
     state_store: SharedStateStore,
     host_context: Option<Arc<dyn HostContext>>,
@@ -1166,7 +1172,7 @@ mod tests {
         assert_eq!(out, json!(21));
     }
 
-    #[cfg(feature = "wasm")]
+    #[cfg(feature = "wasm-slim")]
     #[test]
     fn wasm_mode_works() {
         let ab = Afterburner::builder().mode(Mode::Wasm).build().unwrap();
@@ -1184,6 +1190,7 @@ mod tests {
         assert_eq!(out, json!(100));
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn builder_applies_fuel_limit() {
         // Very low fuel → infinite loop → FuelExhausted.
@@ -1247,6 +1254,7 @@ mod tests {
         // documents the feature gate.
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn run_with_overrides_per_call_limits() {
         let ab = Afterburner::builder()

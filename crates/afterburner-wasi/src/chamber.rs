@@ -113,6 +113,7 @@ impl EpochPacer {
 /// Drives `engine`'s epoch for as long as `running` answers `true`:
 /// sleep one period, then catch up to elapsed time ([`EpochPacer`]).
 /// `clock` is what stores armed on this engine read their backlog from.
+#[allow(dead_code)]
 pub(crate) fn run_epoch_ticker(
     engine: &Engine,
     clock: Arc<EpochClock>,
@@ -121,6 +122,25 @@ pub(crate) fn run_epoch_ticker(
     run_epoch_ticker_with(engine, clock, running, || {
         thread::sleep(Duration::from_millis(TICK_PERIOD_MS));
     });
+}
+
+/// Drives every engine in `engines` in lockstep from one governed ticker
+/// thread so `WasmCombustor`'s primary and nested WebAssembly engines share
+/// a single epoch ticker and a single [`EpochClock`].
+pub(crate) fn run_epoch_ticker_engines(
+    engines: &[Engine],
+    clock: Arc<EpochClock>,
+    running: impl Fn() -> bool,
+) {
+    let mut pacer = EpochPacer::new(clock);
+    while running() {
+        thread::sleep(Duration::from_millis(TICK_PERIOD_MS));
+        pacer.tick(Instant::now(), || {
+            for engine in engines {
+                engine.increment_epoch();
+            }
+        });
+    }
 }
 
 /// [`run_epoch_ticker`] with the sleep between wakes supplied by the
@@ -162,11 +182,13 @@ pub(crate) fn deadline_ticks(clock: Option<&EpochClock>, timeout: Duration, now:
 const STDERR_DIAGNOSIS_CAP: usize = 4 * 1024;
 
 /// Build the per-call `Store`: wire the memory limiter, charge the
-/// fuel budget (`u64::MAX` when unlimited), and arm the epoch
-/// deadline from `timeout_ms` (effectively-infinite when absent).
+/// fuel budget (`u64::MAX` when unlimited), bind the nested WebAssembly
+/// loader to `nested_engine` + `clock`, and arm the epoch deadline from
+/// `timeout_ms` (effectively-infinite when absent).
 pub(crate) fn prepare_store(
     engine: &Engine,
-    clock: Option<&EpochClock>,
+    nested_engine: &Engine,
+    clock: Option<&Arc<EpochClock>>,
     state: HostState,
     limits: &FuelGauge,
 ) -> Result<Store<HostState>> {
@@ -176,6 +198,11 @@ pub(crate) fn prepare_store(
     // point every thrust/columnar/compile path funnels through, so a
     // single line here covers every one of them.
     store.data_mut().limiter_tripped = limits.limiter_tripped.clone();
+    store.data_mut().memory_bytes = limits.memory_bytes;
+    store.data_mut().fuel_bounded = limits.fuel.is_some();
+    store
+        .data_mut()
+        .configure_wasm_loader(nested_engine.clone(), clock.cloned());
     store.limiter(|s| s.limiter());
 
     let fuel = limits.fuel.unwrap_or(u64::MAX);
@@ -184,9 +211,13 @@ pub(crate) fn prepare_store(
         .map_err(|e| AfterburnerError::Engine(format!("set_fuel: {e}")))?;
 
     if let Some(ms) = limits.timeout_ms {
-        let ticks = deadline_ticks(clock, Duration::from_millis(ms), Instant::now());
+        let now = Instant::now();
+        let timeout = Duration::from_millis(ms);
+        store.data_mut().deadline = Some(now + timeout);
+        let ticks = deadline_ticks(clock.map(Arc::as_ref), timeout, now);
         store.set_epoch_deadline(ticks);
     } else {
+        store.data_mut().deadline = None;
         store.set_epoch_deadline(u64::MAX / 2);
     }
     Ok(store)
@@ -203,9 +234,17 @@ pub(crate) fn instantiate_and_start(
     store: &mut Store<HostState>,
     instance_pre: &InstancePre<HostState>,
 ) -> Result<std::result::Result<(), wasmtime::Error>> {
-    let instance = instance_pre
-        .instantiate(&mut *store)
-        .map_err(|e| AfterburnerError::Engine(format!("plugin instantiate: {e}")))?;
+    let instance = match instance_pre.instantiate(&mut *store) {
+        Ok(i) => i,
+        Err(e) => {
+            if e.downcast_ref::<Trap>().is_some()
+                || e.chain().any(|c| c.downcast_ref::<Trap>().is_some())
+            {
+                return Ok(Err(e));
+            }
+            return Err(AfterburnerError::Engine(format!("plugin instantiate: {e}")));
+        }
+    };
     let start = instance
         .get_typed_func::<(), ()>(&mut *store, "_start")
         .map_err(|e| AfterburnerError::Engine(format!("_start lookup: {e}")))?;
@@ -219,13 +258,14 @@ pub(crate) fn instantiate_and_start(
 /// diagnostic events (e.g. `wasm.thrust` → `wasm.thrust.timeout`).
 pub(crate) fn fire(
     engine: &Engine,
-    clock: Option<&EpochClock>,
+    nested_engine: &Engine,
+    clock: Option<&Arc<EpochClock>>,
     instance_pre: &InstancePre<HostState>,
     state: HostState,
     limits: &FuelGauge,
     scope: &str,
 ) -> Result<Store<HostState>> {
-    let mut store = prepare_store(engine, clock, state, limits)?;
+    let mut store = prepare_store(engine, nested_engine, clock, state, limits)?;
     let call_result = instantiate_and_start(&mut store, instance_pre)?;
     // Output-ceiling overflow wins over whatever the trap looks like:
     // the guest-visible failure is an opaque errno-29 write error (or
@@ -238,6 +278,10 @@ pub(crate) fn fire(
         return Err(AfterburnerError::OutputTooLarge { limit });
     }
     if let Err(trap) = call_result {
+        if let Some(denied) = crate::host_imports::find_process_exit_denied(&trap) {
+            ab_event!(Level::Warn, format!("{scope}.exit_denied"), "code" => denied.0);
+            return Err(AfterburnerError::PermissionDenied(denied.to_string()));
+        }
         if let Some(exit) = trap.downcast_ref::<I32Exit>() {
             if exit.0 == 0 {
                 // proc_exit(0): clean exit through WASI - fall through
@@ -397,7 +441,7 @@ mod tests {
         // honest delay and still fails a guest that is never stopped.
         const GENEROUS_MS: u64 = 5_000;
 
-        let mut cfg = wasmtime::Config::new();
+        let mut cfg = crate::wasm_engine::base_config();
         cfg.epoch_interruption(true);
         let engine = wasmtime::Engine::new(&cfg).expect("engine");
         let module = wasmtime::Module::new(&engine, SPIN_WASM).expect("module");

@@ -50,22 +50,69 @@
 //! blobs travel as `{"$blob_b64": "..."}` objects. The polyfill
 //! handles `Buffer` → blob conversion.
 
-use afterburner_core::{AfterburnerError, Result};
+use afterburner_core::{AfterburnerError, FsAccess, Manifold, Result};
 use kovan_channel::flavors::bounded::{Sender as BoundedTx, channel as bounded_channel};
 use kovan_channel::flavors::unbounded::{
     Receiver as UnboundedRx, Sender as UnboundedTx, channel as unbounded_channel,
 };
 use kovan_map::HopscotchMap;
-use rusqlite::{Connection, OpenFlags, params_from_iter, types::Value as SqlValue};
+use rusqlite::{
+    Connection, InterruptHandle, OpenFlags,
+    hooks::{AuthAction, AuthContext, Authorization},
+    limits::Limit,
+    params_from_iter,
+    types::Value as SqlValue,
+};
 use serde_json::{Value as JsonValue, json};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 pub type DbId = i64;
+
+/// Maximum simultaneously open SQLite databases per runtime store.
+pub const MAX_OPEN_DBS: usize = 32;
+
+/// Default maximum SQLite string/blob length (16 MiB) when `memory_bytes` is unset.
+pub const DEFAULT_MAX_SQLITE_LENGTH: usize = 16 * 1024 * 1024;
+
+/// SQLite VM instructions executed between each `progress_handler` invocation.
+const PROGRESS_HANDLER_INTERVAL: i32 = 1000;
+
+/// Per-statement VM-op budget enforced by the progress handler (10,000 ticks *
+/// 1,000 SQLite VM ops = 10M VM ops) so fuel-only `WITH RECURSIVE` infinite
+/// loops cannot hang a host worker thread forever.
+const MAX_PROGRESS_TICKS_PER_STMT: u64 = 10_000;
+
+/// Maximum SQLite VM operations per statement (`MAX_PROGRESS_TICKS_PER_STMT * PROGRESS_HANDLER_INTERVAL`).
+const MAX_VM_OPS_PER_STMT: u64 = MAX_PROGRESS_TICKS_PER_STMT * (PROGRESS_HANDLER_INTERVAL as u64);
+
+const INTERRUPT_NONE: u8 = 0;
+const INTERRUPT_STEP_LIMIT: u8 = 1;
+const INTERRUPT_DEADLINE: u8 = 2;
+
+/// Maximum rows returned by a single `all()` query.
+const MAX_RESULT_ROWS: usize = 100_000;
+
+/// Resource limits applied to each opened SQLite connection.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SqliteLimits {
+    pub memory_bytes: Option<usize>,
+    pub deadline: Option<Instant>,
+}
+
+#[derive(Debug, Clone)]
+struct OpenPlan {
+    target: String,
+    flags: OpenFlags,
+    allow_attach: bool,
+    limits: SqliteLimits,
+}
 
 #[derive(Clone)]
 struct ConnHandle {
     cmd_tx: UnboundedTx<DbCommand>,
+    interrupt: Arc<InterruptHandle>,
 }
 
 enum DbCommand {
@@ -102,11 +149,28 @@ pub struct RunResult {
 pub struct SqliteShadow {
     conns: HopscotchMap<DbId, ConnHandle>,
     next_id: AtomicI64,
+    open_count: AtomicUsize,
 }
 
 impl Default for SqliteShadow {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for SqliteShadow {
+    fn drop(&mut self) {
+        let ids: Vec<DbId> = self.conns.iter().map(|(id, _)| id).collect();
+        // Interrupt every live connection first so any runaway statement
+        // aborts before we wait for the worker threads to drain `Close`.
+        for id in &ids {
+            if let Some(handle) = self.conns.get(id) {
+                handle.interrupt.interrupt();
+            }
+        }
+        for id in ids {
+            let _ = self.close(id);
+        }
     }
 }
 
@@ -122,36 +186,85 @@ impl SqliteShadow {
             conns: HopscotchMap::new(),
             // Start at 1 so JS can use `0` as "no database".
             next_id: AtomicI64::new(1),
+            open_count: AtomicUsize::new(0),
         }
     }
 
-    /// Open a database file. `:memory:` opens an in-memory database
-    /// (matches sqlite3's convention). The new connection runs in a
-    /// fresh worker thread; the returned id is the JS-side handle.
+    /// Open a database file with open capabilities and default limits.
+    /// Production callers MUST use [`Self::open_with_policy`] so the active
+    /// `Manifold` and `FuelGauge` limits are enforced.
     pub fn open(self: &Arc<Self>, path: &str) -> Result<DbId> {
-        // Validate path eagerly so `new sqlite3.Database` fails fast
-        // for an obviously-bad path. The actual `Connection::open` is
-        // re-tried inside the worker thread (where we own the conn),
-        // but we run it once here too so the synchronous error path
-        // surfaces an Err before the worker is spawned.
-        let conn = open_connection(path)
-            .map_err(|e| AfterburnerError::Host(format!("sqlite3.Database({path}): {e}")))?;
-        // Drop the probe connection - the worker will open its own.
-        // (Two opens of the same file are fine; SQLite's locking
-        // handles concurrent process-level access.)
-        drop(conn);
+        self.open_with_policy(path, &Manifold::open(), SqliteLimits::default())
+    }
+
+    /// Open a database subject to `manifold.fs` and `limits`.
+    ///
+    /// * `:memory:` is always permitted (in-memory only, no disk access).
+    /// * `file:` URIs are rejected so URI parameters (`mode=`, `vfs=`, etc.)
+    ///   cannot bypass path validation.
+    /// * Empty path (`""`, SQLite temporary file on disk) is rejected when
+    ///   `FsAccess::None` or `FsAccess::ReadOnly`.
+    /// * Any filesystem path is validated via `fs_host::validate_read`
+    ///   (`SQLITE_OPEN_READ_ONLY`) or `fs_host::validate_write`
+    ///   (`SQLITE_OPEN_READ_WRITE | SQLITE_OPEN_CREATE`).
+    /// * Connections install an authorizer blocking `ATTACH`/`DETACH` whenever
+    ///   filesystem access is restricted, enforce `SQLITE_LIMIT_LENGTH`, and
+    ///   install a `progress_handler` honoring `limits.deadline`.
+    pub fn open_with_policy(
+        self: &Arc<Self>,
+        path: &str,
+        manifold: &Manifold,
+        limits: SqliteLimits,
+    ) -> Result<DbId> {
+        let plan = build_open_plan(path, manifold, limits)?;
+
+        let prev = self.open_count.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_OPEN_DBS {
+            self.open_count.fetch_sub(1, Ordering::AcqRel);
+            return Err(AfterburnerError::Host(format!(
+                "sqlite3.Database: max open databases ({MAX_OPEN_DBS}) exceeded"
+            )));
+        }
+
+        let op_ticks = Arc::new(AtomicU64::new(0));
+        let interrupt_reason = Arc::new(AtomicU8::new(INTERRUPT_NONE));
+        let conn =
+            match open_connection(&plan, Arc::clone(&op_ticks), Arc::clone(&interrupt_reason)) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.open_count.fetch_sub(1, Ordering::AcqRel);
+                    return Err(AfterburnerError::Host(format!(
+                        "sqlite3.Database({path}): {e}"
+                    )));
+                }
+            };
+        let interrupt = Arc::new(conn.get_interrupt_handle());
+        let max_result_bytes = plan
+            .limits
+            .memory_bytes
+            .unwrap_or(DEFAULT_MAX_SQLITE_LENGTH)
+            .clamp(64 * 1024, DEFAULT_MAX_SQLITE_LENGTH);
 
         let (tx, rx) = unbounded_channel::<DbCommand>();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let path = path.to_string();
         // Governed (T7): named and subordinated per whatever
         // `afterburner_core::governance::set_helper_governance` last
         // installed for this process, or ungoverned by default.
         let name = afterburner_core::governance::helper_governance()
             .thread_name("sqlite3-shadow", &format!("-{id}"));
-        crate::governance::spawn_governed(name, move || run_worker(path, rx))
-            .map_err(|e| AfterburnerError::Host(format!("sqlite3 worker spawn: {e}")))?;
-        self.conns.insert(id, ConnHandle { cmd_tx: tx });
+        if let Err(e) = crate::governance::spawn_governed(name, move || {
+            run_worker(conn, op_ticks, interrupt_reason, max_result_bytes, rx)
+        }) {
+            self.open_count.fetch_sub(1, Ordering::AcqRel);
+            return Err(AfterburnerError::Host(format!("sqlite3 worker spawn: {e}")));
+        }
+        self.conns.insert(
+            id,
+            ConnHandle {
+                cmd_tx: tx,
+                interrupt,
+            },
+        );
         Ok(id)
     }
 
@@ -208,6 +321,8 @@ impl SqliteShadow {
                 "sqlite3.close: unknown db id {id}"
             )));
         };
+        self.open_count.fetch_sub(1, Ordering::AcqRel);
+        handle.interrupt.interrupt();
         let (tx, rx) = bounded_channel::<()>(1);
         handle.cmd_tx.send(DbCommand::Close { reply: tx });
         // Best-effort wait for the worker to drop the conn before we
@@ -224,66 +339,183 @@ impl SqliteShadow {
     }
 }
 
-/// Open with the same flags `node-sqlite3` uses by default
-/// (READWRITE | CREATE | URI). The `bundled` build of rusqlite
-/// always serialises threads at the SQLite level, so concurrent
-/// access from outside the worker is safe - but we restrict access
-/// to the worker thread anyway by construction.
-fn open_connection(path: &str) -> rusqlite::Result<Connection> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_CREATE
-        | OpenFlags::SQLITE_OPEN_URI;
-    Connection::open_with_flags(path, flags)
+fn build_open_plan(path: &str, manifold: &Manifold, limits: SqliteLimits) -> Result<OpenPlan> {
+    let allow_attach = matches!(&manifold.fs, FsAccess::ReadWrite(roots) if roots.is_empty());
+
+    if path == ":memory:" {
+        return Ok(OpenPlan {
+            target: ":memory:".to_string(),
+            flags: OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+            allow_attach,
+            limits,
+        });
+    }
+
+    if path
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"file:"))
+    {
+        return Err(AfterburnerError::PermissionDenied(
+            "sqlite3: file: URIs are not permitted by sandbox policy".into(),
+        ));
+    }
+
+    if path.is_empty() {
+        if !allow_attach {
+            return Err(AfterburnerError::PermissionDenied(
+                "sqlite3: temporary disk database denied by manifold".into(),
+            ));
+        }
+        return Ok(OpenPlan {
+            target: String::new(),
+            flags: OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+            allow_attach,
+            limits,
+        });
+    }
+
+    match &manifold.fs {
+        FsAccess::None => Err(AfterburnerError::PermissionDenied(
+            "sqlite3: file access denied by manifold".into(),
+        )),
+        FsAccess::ReadOnly(_) => {
+            let resolved = crate::fs_host::validate_read(path, &manifold.fs)?;
+            Ok(OpenPlan {
+                target: resolved.to_string_lossy().into_owned(),
+                flags: OpenFlags::SQLITE_OPEN_READ_ONLY,
+                allow_attach: false,
+                limits,
+            })
+        }
+        FsAccess::ReadWrite(_) => {
+            let resolved = crate::fs_host::validate_write(path, &manifold.fs)?;
+            Ok(OpenPlan {
+                target: resolved.to_string_lossy().into_owned(),
+                flags: OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+                allow_attach,
+                limits,
+            })
+        }
+    }
 }
 
-fn run_worker(path: String, rx: UnboundedRx<DbCommand>) {
-    let conn = match open_connection(&path) {
-        Ok(c) => c,
-        Err(_e) => {
-            // Path validation already happened in `open`; if we hit
-            // an error here, the file was concurrently removed or
-            // permissions changed. Drain commands with an error
-            // until the user gives up and closes.
-            while let Some(cmd) = rx.recv() {
-                let err = || AfterburnerError::Host(format!("sqlite3 worker: cannot open {path}"));
-                match cmd {
-                    DbCommand::Run { reply, .. } => {
-                        reply.send(Err(err()));
-                    }
-                    DbCommand::Get { reply, .. } => {
-                        reply.send(Err(err()));
-                    }
-                    DbCommand::All { reply, .. } => {
-                        reply.send(Err(err()));
-                    }
-                    DbCommand::Exec { reply, .. } => {
-                        reply.send(Err(err()));
-                    }
-                    DbCommand::Close { reply } => {
-                        reply.send(());
-                        return;
-                    }
-                }
-            }
-            return;
+/// Open a SQLite connection without `SQLITE_OPEN_URI` and configure sandbox
+/// guardrails: memory/page bounds (`temp_store = MEMORY`, `max_page_count`),
+/// authorizer (blocks `ATTACH`/`DETACH`, `load_extension`, and dangerous/
+/// process-wide `PRAGMA`s), `SQLITE_LIMIT_LENGTH`, and a deadline + VM-op
+/// budget `progress_handler`.
+fn open_connection(
+    plan: &OpenPlan,
+    op_ticks: Arc<AtomicU64>,
+    interrupt_reason: Arc<AtomicU8>,
+) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(&plan.target, plan.flags)?;
+    let max_len = plan
+        .limits
+        .memory_bytes
+        .unwrap_or(DEFAULT_MAX_SQLITE_LENGTH)
+        .min(DEFAULT_MAX_SQLITE_LENGTH)
+        .min(i32::MAX as usize) as i32;
+    let _ = conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, max_len.max(1024));
+    if !plan.allow_attach {
+        let _ = conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
+    }
+    let is_memory = plan.target == ":memory:";
+    if is_memory || !plan.allow_attach {
+        let _ = conn.execute_batch("PRAGMA temp_store = MEMORY;");
+        let max_bytes = plan
+            .limits
+            .memory_bytes
+            .unwrap_or(DEFAULT_MAX_SQLITE_LENGTH);
+        let max_pages = (max_bytes / 4096).max(256);
+        let _ = conn.execute_batch(&format!("PRAGMA max_page_count = {max_pages};"));
+    }
+    let allow_attach = plan.allow_attach;
+    conn.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Attach { .. } | AuthAction::Detach { .. } if !allow_attach => {
+            Authorization::Deny
         }
-    };
+        AuthAction::Function { function_name }
+            if function_name.eq_ignore_ascii_case("load_extension") =>
+        {
+            Authorization::Deny
+        }
+        AuthAction::Pragma { pragma_name, .. } => {
+            const ALWAYS_BLOCKED: &[&str] = &[
+                "hard_heap_limit",
+                "soft_heap_limit",
+                "temp_store_directory",
+                "data_store_directory",
+                "writable_schema",
+            ];
+            const RESTRICTED_BLOCKED: &[&str] =
+                &["temp_store", "max_page_count", "mmap_size", "journal_mode"];
+            let blocked = ALWAYS_BLOCKED
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(pragma_name))
+                || ((is_memory || !allow_attach)
+                    && RESTRICTED_BLOCKED
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(pragma_name)));
+            if blocked {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }
+        _ => Authorization::Allow,
+    }))?;
+    let deadline = plan.limits.deadline;
+    conn.progress_handler(
+        PROGRESS_HANDLER_INTERVAL,
+        Some(move || {
+            let ticks = op_ticks.fetch_add(1, Ordering::Relaxed) + 1;
+            if ticks > MAX_PROGRESS_TICKS_PER_STMT {
+                interrupt_reason.store(INTERRUPT_STEP_LIMIT, Ordering::Release);
+                return true;
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                interrupt_reason.store(INTERRUPT_DEADLINE, Ordering::Release);
+                return true;
+            }
+            false
+        }),
+    )?;
+    Ok(conn)
+}
 
+fn run_worker(
+    conn: Connection,
+    op_ticks: Arc<AtomicU64>,
+    interrupt_reason: Arc<AtomicU8>,
+    max_result_bytes: usize,
+    rx: UnboundedRx<DbCommand>,
+) {
     while let Some(cmd) = rx.recv() {
+        op_ticks.store(0, Ordering::Relaxed);
+        interrupt_reason.store(INTERRUPT_NONE, Ordering::Release);
         match cmd {
             DbCommand::Run { sql, params, reply } => {
-                reply.send(do_run(&conn, &sql, params));
+                reply.send(do_run(&conn, &sql, params, &interrupt_reason));
             }
             DbCommand::Get { sql, params, reply } => {
-                reply.send(do_get(&conn, &sql, params));
+                reply.send(do_get(&conn, &sql, params, &interrupt_reason));
             }
             DbCommand::All { sql, params, reply } => {
-                reply.send(do_all(&conn, &sql, params));
+                reply.send(do_all(
+                    &conn,
+                    &sql,
+                    params,
+                    max_result_bytes,
+                    &interrupt_reason,
+                ));
             }
             DbCommand::Exec { sql, reply } => {
-                reply.send(do_exec(&conn, &sql));
+                reply.send(do_exec(&conn, &sql, &interrupt_reason));
             }
             DbCommand::Close { reply } => {
+                drop(conn);
                 reply.send(());
                 return;
             }
@@ -291,21 +523,31 @@ fn run_worker(path: String, rx: UnboundedRx<DbCommand>) {
     }
 }
 
-fn do_run(conn: &Connection, sql: &str, params: Vec<JsonValue>) -> Result<RunResult> {
+fn do_run(
+    conn: &Connection,
+    sql: &str,
+    params: Vec<JsonValue>,
+    interrupt_reason: &AtomicU8,
+) -> Result<RunResult> {
     let bound = bind_params(params)?;
-    let mut stmt = prepare(conn, sql)?;
+    let mut stmt = prepare(conn, sql, interrupt_reason)?;
     let changes = stmt
         .execute(params_from_iter(bound.iter()))
-        .map_err(map_err)?;
+        .map_err(|e| map_err(e, interrupt_reason))?;
     Ok(RunResult {
         last_insert_rowid: conn.last_insert_rowid(),
         changes: changes as u64,
     })
 }
 
-fn do_get(conn: &Connection, sql: &str, params: Vec<JsonValue>) -> Result<Option<JsonValue>> {
+fn do_get(
+    conn: &Connection,
+    sql: &str,
+    params: Vec<JsonValue>,
+    interrupt_reason: &AtomicU8,
+) -> Result<Option<JsonValue>> {
     let bound = bind_params(params)?;
-    let mut stmt = prepare(conn, sql)?;
+    let mut stmt = prepare(conn, sql, interrupt_reason)?;
     let column_names: Vec<String> = stmt
         .column_names()
         .into_iter()
@@ -313,16 +555,22 @@ fn do_get(conn: &Connection, sql: &str, params: Vec<JsonValue>) -> Result<Option
         .collect();
     let mut rows = stmt
         .query(params_from_iter(bound.iter()))
-        .map_err(map_err)?;
-    match rows.next().map_err(map_err)? {
+        .map_err(|e| map_err(e, interrupt_reason))?;
+    match rows.next().map_err(|e| map_err(e, interrupt_reason))? {
         Some(row) => Ok(Some(row_to_json(row, &column_names)?)),
         None => Ok(None),
     }
 }
 
-fn do_all(conn: &Connection, sql: &str, params: Vec<JsonValue>) -> Result<Vec<JsonValue>> {
+fn do_all(
+    conn: &Connection,
+    sql: &str,
+    params: Vec<JsonValue>,
+    max_result_bytes: usize,
+    interrupt_reason: &AtomicU8,
+) -> Result<Vec<JsonValue>> {
     let bound = bind_params(params)?;
-    let mut stmt = prepare(conn, sql)?;
+    let mut stmt = prepare(conn, sql, interrupt_reason)?;
     let column_names: Vec<String> = stmt
         .column_names()
         .into_iter()
@@ -330,23 +578,58 @@ fn do_all(conn: &Connection, sql: &str, params: Vec<JsonValue>) -> Result<Vec<Js
         .collect();
     let mut rows = stmt
         .query(params_from_iter(bound.iter()))
-        .map_err(map_err)?;
+        .map_err(|e| map_err(e, interrupt_reason))?;
     let mut out = Vec::new();
-    while let Some(row) = rows.next().map_err(map_err)? {
-        out.push(row_to_json(row, &column_names)?);
+    let mut total_bytes: usize = 0;
+    while let Some(row) = rows.next().map_err(|e| map_err(e, interrupt_reason))? {
+        if out.len() >= MAX_RESULT_ROWS {
+            return Err(AfterburnerError::Host(format!(
+                "sqlite3.all: result row limit exceeded ({MAX_RESULT_ROWS} rows)"
+            )));
+        }
+        let (val, row_bytes) = row_to_json_with_size(row, &column_names)?;
+        total_bytes = total_bytes.saturating_add(row_bytes);
+        if total_bytes > max_result_bytes {
+            return Err(AfterburnerError::Host(format!(
+                "sqlite3.all: result byte limit exceeded ({max_result_bytes} bytes)"
+            )));
+        }
+        out.push(val);
     }
     Ok(out)
 }
 
-fn do_exec(conn: &Connection, sql: &str) -> Result<()> {
-    conn.execute_batch(sql).map_err(map_err)
+fn do_exec(conn: &Connection, sql: &str, interrupt_reason: &AtomicU8) -> Result<()> {
+    conn.execute_batch(sql)
+        .map_err(|e| map_err(e, interrupt_reason))
 }
 
-fn prepare<'c>(conn: &'c Connection, sql: &str) -> Result<rusqlite::CachedStatement<'c>> {
-    conn.prepare_cached(sql).map_err(map_err)
+fn prepare<'c>(
+    conn: &'c Connection,
+    sql: &str,
+    interrupt_reason: &AtomicU8,
+) -> Result<rusqlite::CachedStatement<'c>> {
+    conn.prepare_cached(sql)
+        .map_err(|e| map_err(e, interrupt_reason))
 }
 
-fn map_err(e: rusqlite::Error) -> AfterburnerError {
+fn map_err(e: rusqlite::Error, interrupt_reason: &AtomicU8) -> AfterburnerError {
+    if matches!(
+        &e,
+        rusqlite::Error::SqliteFailure(err, _) if err.code == rusqlite::ErrorCode::OperationInterrupted
+    ) {
+        match interrupt_reason.load(Ordering::Acquire) {
+            INTERRUPT_STEP_LIMIT => {
+                return AfterburnerError::Host(format!(
+                    "sqlite3: query VM step limit exceeded ({MAX_VM_OPS_PER_STMT} ops)"
+                ));
+            }
+            INTERRUPT_DEADLINE => {
+                return AfterburnerError::Timeout;
+            }
+            _ => {}
+        }
+    }
     AfterburnerError::Host(format!("sqlite3: {e}"))
 }
 
@@ -396,25 +679,40 @@ fn bind_params(params: Vec<JsonValue>) -> Result<Vec<SqlValue>> {
 }
 
 fn row_to_json(row: &rusqlite::Row<'_>, column_names: &[String]) -> Result<JsonValue> {
+    row_to_json_with_size(row, column_names).map(|(v, _)| v)
+}
+
+fn row_to_json_with_size(
+    row: &rusqlite::Row<'_>,
+    column_names: &[String],
+) -> Result<(JsonValue, usize)> {
     use base64::Engine as _;
     let mut obj = serde_json::Map::with_capacity(column_names.len());
+    let mut est_bytes: usize = 64;
     for (i, name) in column_names.iter().enumerate() {
-        let v: SqlValue = row.get(i).map_err(map_err)?;
+        let v: SqlValue = row
+            .get(i)
+            .map_err(|e| AfterburnerError::Host(format!("sqlite3: {e}")))?;
+        est_bytes = est_bytes.saturating_add(name.len() + 16);
         let json_v = match v {
             SqlValue::Null => JsonValue::Null,
             SqlValue::Integer(n) => json!(n),
             SqlValue::Real(f) => json!(f),
-            SqlValue::Text(s) => JsonValue::String(s),
+            SqlValue::Text(s) => {
+                est_bytes = est_bytes.saturating_add(s.len());
+                JsonValue::String(s)
+            }
             SqlValue::Blob(b) => {
                 // Mirror the parameter shape - Buffer round-trips
                 // through `{"$blob_b64": "..."}`.
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&b);
+                est_bytes = est_bytes.saturating_add(b64.len() + 16);
                 json!({ "$blob_b64": b64 })
             }
         };
         obj.insert(name.clone(), json_v);
     }
-    Ok(JsonValue::Object(obj))
+    Ok((JsonValue::Object(obj), est_bytes))
 }
 
 #[cfg(test)]
@@ -917,5 +1215,120 @@ mod tests {
             .expect("row");
         assert_eq!(row["n"], json!(7));
         s.close(id2).expect("close 2");
+    }
+
+    #[test]
+    fn multibyte_utf8_path_does_not_panic() {
+        let s = Arc::new(SqliteShadow::new());
+        let res = s.open_with_policy("ééé.db", &Manifold::sealed(), SqliteLimits::default());
+        assert!(
+            matches!(res, Err(AfterburnerError::PermissionDenied(_))),
+            "expected PermissionDenied for multi-byte UTF-8 path under sealed, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn memory_db_blocks_dangerous_pragmas_and_bounds_recursive_cte() {
+        let s = Arc::new(SqliteShadow::new());
+        let id = s
+            .open_with_policy(":memory:", &Manifold::sealed(), SqliteLimits::default())
+            .expect("open :memory:");
+
+        for pragma in [
+            "PRAGMA hard_heap_limit = 1;",
+            "PRAGMA soft_heap_limit = 1;",
+            "PRAGMA temp_store_directory = '/tmp';",
+            "PRAGMA writable_schema = ON;",
+            "PRAGMA max_page_count = 999999999;",
+        ] {
+            let res = s.exec(id, pragma);
+            assert!(
+                res.is_err(),
+                "expected dangerous pragma `{pragma}` to be denied, got {res:?}"
+            );
+        }
+
+        // Unbounded recursive CTE without a wall-clock deadline must still
+        // abort via the per-statement VM-op progress budget and name the
+        // step limit explicitly (not a generic "interrupted").
+        let cte = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT max(x) FROM cnt";
+        let err = s
+            .all(id, cte, vec![])
+            .expect_err("expected infinite recursive CTE to hit step limit");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("VM step limit exceeded")
+                && msg.contains(&MAX_VM_OPS_PER_STMT.to_string()),
+            "expected VM step limit error naming {MAX_VM_OPS_PER_STMT}, got: {msg}"
+        );
+
+        s.close(id).expect("close");
+    }
+
+    #[test]
+    fn all_row_and_byte_limits_name_the_limit_hit() {
+        let s = Arc::new(SqliteShadow::new());
+        let id = s
+            .open_with_policy(":memory:", &Manifold::sealed(), SqliteLimits::default())
+            .expect("open :memory:");
+
+        // Over 100k rows must name the result row limit (not generic "memory limit exceeded").
+        let row_sql = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 100050) SELECT x FROM cnt";
+        let row_err = s
+            .all(id, row_sql, vec![])
+            .expect_err("expected >100k rows to fail");
+        let row_msg = row_err.to_string();
+        assert!(
+            row_msg.contains("result row limit exceeded")
+                && row_msg.contains(&MAX_RESULT_ROWS.to_string()),
+            "expected result row limit error naming {MAX_RESULT_ROWS}, got: {row_msg}"
+        );
+        s.close(id).expect("close");
+
+        // Exceeding max_result_bytes must name the result byte limit.
+        let id_bytes = s
+            .open_with_policy(
+                ":memory:",
+                &Manifold::sealed(),
+                SqliteLimits {
+                    memory_bytes: Some(64 * 1024),
+                    deadline: None,
+                },
+            )
+            .expect("open :memory: with 64 KiB cap");
+        let byte_sql = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 1000) SELECT hex(randomblob(256)) AS b FROM cnt";
+        let byte_err = s
+            .all(id_bytes, byte_sql, vec![])
+            .expect_err("expected byte limit to fail");
+        let byte_msg = byte_err.to_string();
+        assert!(
+            byte_msg.contains("result byte limit exceeded") && byte_msg.contains("65536"),
+            "expected result byte limit error naming 65536, got: {byte_msg}"
+        );
+        s.close(id_bytes).expect("close");
+
+        // Expired deadline returns Timeout.
+        let id_dl = s
+            .open_with_policy(
+                ":memory:",
+                &Manifold::sealed(),
+                SqliteLimits {
+                    memory_bytes: None,
+                    deadline: Some(Instant::now() - std::time::Duration::from_millis(1)),
+                },
+            )
+            .expect("open :memory: with past deadline");
+        let dl_err = s
+            .all(
+                id_dl,
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT max(x) FROM cnt",
+                vec![],
+            )
+            .expect_err("expected expired deadline to time out");
+        assert!(
+            matches!(dl_err, AfterburnerError::Timeout),
+            "expected AfterburnerError::Timeout, got {dl_err:?}"
+        );
+        s.close(id_dl).expect("close");
     }
 }

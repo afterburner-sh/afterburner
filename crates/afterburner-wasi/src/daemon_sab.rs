@@ -34,9 +34,17 @@
 use kovan_map::HopscotchMap;
 use memmap2::{MmapMut, MmapOptions};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub type RegionId = i64;
+
+/// Default cumulative SharedArrayBuffer memory ceiling (64 MiB) when
+/// `FuelGauge::memory_bytes` is unset.
+pub const DEFAULT_MAX_SAB_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum simultaneously live SAB regions per store.
+pub const MAX_SAB_REGIONS: usize = 256;
+/// Prefix enforced on all named shm files created and opened by `DaemonSab`.
+const SAB_FILE_PREFIX: &str = "burn-sab-";
 
 pub const ERR_BAD_ID: i32 = -1;
 pub const ERR_OUT_OF_BOUNDS: i32 = -2;
@@ -60,8 +68,11 @@ struct Region {
     /// to look it up.
     byte_length: usize,
     /// Filesystem path (or shm name) the region was created at, for
-    /// cross-process descriptor passing. Empty for ad-hoc regions.
+    /// cross-process descriptor passing. Empty for anonymous regions.
     descriptor: String,
+    /// `true` only when this `DaemonSab` created the backing shm file.
+    /// `Drop` unlinks ONLY owned files — never paths attached via `open()`.
+    owned: bool,
 }
 
 impl Region {
@@ -76,6 +87,9 @@ impl Region {
 pub struct DaemonSab {
     next_id: AtomicI32,
     regions: HopscotchMap<RegionId, Region>,
+    allocated_bytes: AtomicUsize,
+    region_count: AtomicUsize,
+    max_bytes: usize,
 }
 
 impl Default for DaemonSab {
@@ -83,21 +97,24 @@ impl Default for DaemonSab {
         Self {
             next_id: AtomicI32::new(1),
             regions: HopscotchMap::new(),
+            allocated_bytes: AtomicUsize::new(0),
+            region_count: AtomicUsize::new(0),
+            max_bytes: DEFAULT_MAX_SAB_BYTES,
         }
     }
 }
 
 impl Drop for DaemonSab {
-    /// Best-effort cleanup of named shm files we created. Other
-    /// processes attached via the descriptor keep their mappings
-    /// alive after the unlink (Linux semantics: an `unlink` of a
-    /// mapped file removes the dir entry but the inode stays until
-    /// all mappings drop). This avoids leaving files in `/dev/shm`
-    /// when the parent process exits cleanly.
+    /// Best-effort cleanup of named shm files *we* created (`region.owned`).
+    /// Regions attached via `open()` have `owned == false` and are never
+    /// unlinked. Other processes attached via the descriptor keep their
+    /// mappings alive after the unlink (POSIX semantics: an `unlink` of a
+    /// mapped file removes the dir entry while the inode stays until all
+    /// mappings drop).
     fn drop(&mut self) {
         #[cfg(unix)]
         for (_, region) in self.regions.iter() {
-            if !region.descriptor.is_empty() {
+            if region.owned && !region.descriptor.is_empty() {
                 let _ = std::fs::remove_file(&region.descriptor);
             }
         }
@@ -109,11 +126,59 @@ impl DaemonSab {
         Arc::new(Self::default())
     }
 
-    /// Allocate a fresh shared region. Returns a positive region_id
-    /// on success, negative `ERR_*` code on failure.
+    /// Construct a `DaemonSab` capped by `memory_bytes` (defaulting to
+    /// [`DEFAULT_MAX_SAB_BYTES`] when `None`).
+    pub fn with_max_bytes(memory_bytes: Option<usize>) -> Arc<Self> {
+        Arc::new(Self {
+            next_id: AtomicI32::new(1),
+            regions: HopscotchMap::new(),
+            allocated_bytes: AtomicUsize::new(0),
+            region_count: AtomicUsize::new(0),
+            max_bytes: memory_bytes.unwrap_or(DEFAULT_MAX_SAB_BYTES),
+        })
+    }
+
+    fn reserve_quota(&self, byte_length: usize) -> bool {
+        let prev_count = self.region_count.fetch_add(1, Ordering::AcqRel);
+        if prev_count >= MAX_SAB_REGIONS {
+            self.region_count.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        loop {
+            let cur = self.allocated_bytes.load(Ordering::Acquire);
+            let Some(next) = cur.checked_add(byte_length) else {
+                self.region_count.fetch_sub(1, Ordering::AcqRel);
+                return false;
+            };
+            if next > self.max_bytes {
+                self.region_count.fetch_sub(1, Ordering::AcqRel);
+                return false;
+            }
+            if self
+                .allocated_bytes
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    fn release_quota(&self, byte_length: usize) {
+        self.allocated_bytes
+            .fetch_sub(byte_length, Ordering::AcqRel);
+        self.region_count.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Allocate a fresh named shared region (for daemon worker mode where
+    /// child processes re-attach via descriptor). Returns a positive
+    /// `region_id` on success, negative `ERR_*` code on failure.
     pub fn alloc(&self, byte_length: usize) -> i64 {
         if byte_length == 0 {
             return ERR_BAD_WIDTH as i64;
+        }
+        if !self.reserve_quota(byte_length) {
+            return ERR_IO as i64;
         }
         match build_region(byte_length) {
             Ok(region) => {
@@ -121,28 +186,71 @@ impl DaemonSab {
                 self.regions.insert(id, region);
                 id
             }
-            Err(_) => ERR_IO as i64,
+            Err(_) => {
+                self.release_quota(byte_length);
+                ERR_IO as i64
+            }
+        }
+    }
+
+    /// Allocate an anonymous in-memory region (`MmapMut::map_anon`) that
+    /// never touches the host filesystem. Used when `daemon_workers` is
+    /// absent so `FsAccess::None` is never violated.
+    pub fn alloc_anon(&self, byte_length: usize) -> i64 {
+        if byte_length == 0 {
+            return ERR_BAD_WIDTH as i64;
+        }
+        if !self.reserve_quota(byte_length) {
+            return ERR_IO as i64;
+        }
+        match build_anon_region(byte_length) {
+            Ok(region) => {
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed) as i64;
+                self.regions.insert(id, region);
+                id
+            }
+            Err(_) => {
+                self.release_quota(byte_length);
+                ERR_IO as i64
+            }
         }
     }
 
     /// Open an existing shared region by descriptor (path/handle).
     /// Used by worker subprocesses to reattach to a region the
-    /// parent created.
+    /// parent created. Validates that the descriptor is a non-symlink
+    /// regular file strictly inside the host shm directory with the
+    /// `burn-sab-` filename prefix.
     pub fn open(&self, descriptor: &str, byte_length: usize) -> i64 {
+        if byte_length == 0 {
+            return ERR_BAD_WIDTH as i64;
+        }
+        if !self.reserve_quota(byte_length) {
+            return ERR_IO as i64;
+        }
         match open_region(descriptor, byte_length) {
             Ok(region) => {
                 let id = self.next_id.fetch_add(1, Ordering::Relaxed) as i64;
                 self.regions.insert(id, region);
                 id
             }
-            Err(_) => ERR_IO as i64,
+            Err(_) => {
+                self.release_quota(byte_length);
+                ERR_IO as i64
+            }
         }
     }
 
-    /// Release a region. The mapping stays alive until the last
-    /// process unmaps; we just drop our reference.
+    /// Release a region. Unlinks any owned shm file we created, drops our
+    /// mapping reference (other processes keep their mappings alive per POSIX
+    /// unlink semantics), and reclaims our byte/count quota.
     pub fn release(&self, region_id: RegionId) -> i32 {
-        if self.regions.remove(&region_id).is_some() {
+        if let Some(region) = self.regions.remove(&region_id) {
+            #[cfg(unix)]
+            if region.owned && !region.descriptor.is_empty() {
+                let _ = std::fs::remove_file(&region.descriptor);
+            }
+            self.release_quota(region.byte_length);
             0
         } else {
             ERR_BAD_ID
@@ -195,9 +303,15 @@ impl DaemonSab {
         0
     }
 
-    /// Atomic load of `width` bytes (1/2/4/8) at `byte_offset`.
+    /// Atomic load of `width` bytes (4/8) at `byte_offset`.
     /// Returns the value as i64 (zero-extended for unsigned widths).
     pub fn atomic_load(&self, region_id: RegionId, byte_offset: usize, width: u8) -> i64 {
+        if width != 4 && width != 8 {
+            return ERR_BAD_WIDTH as i64;
+        }
+        if !byte_offset.is_multiple_of(width as usize) {
+            return ERR_BAD_WIDTH as i64;
+        }
         let region = match self.regions.get(&region_id) {
             Some(r) => r,
             None => return ERR_BAD_ID as i64,
@@ -223,6 +337,12 @@ impl DaemonSab {
         value: i64,
         width: u8,
     ) -> i32 {
+        if width != 4 && width != 8 {
+            return ERR_BAD_WIDTH;
+        }
+        if !byte_offset.is_multiple_of(width as usize) {
+            return ERR_BAD_WIDTH;
+        }
         let region = match self.regions.get(&region_id) {
             Some(r) => r,
             None => return ERR_BAD_ID,
@@ -252,6 +372,12 @@ impl DaemonSab {
         replacement: i64,
         width: u8,
     ) -> i64 {
+        if width != 4 && width != 8 {
+            return ERR_BAD_WIDTH as i64;
+        }
+        if !byte_offset.is_multiple_of(width as usize) {
+            return ERR_BAD_WIDTH as i64;
+        }
         let region = match self.regions.get(&region_id) {
             Some(r) => r,
             None => return ERR_BAD_ID as i64,
@@ -299,6 +425,9 @@ impl DaemonSab {
         expected: i32,
         timeout_ms: i64,
     ) -> i32 {
+        if !byte_offset.is_multiple_of(4) {
+            return ERR_BAD_WIDTH;
+        }
         let region = match self.regions.get(&region_id) {
             Some(r) => r,
             None => return ERR_BAD_ID,
@@ -358,6 +487,9 @@ impl DaemonSab {
     /// the kernel doesn't tell us the exact count on every platform,
     /// so we wake all and report `count`).
     pub fn notify(&self, region_id: RegionId, byte_offset: usize, count: i64) -> i32 {
+        if !byte_offset.is_multiple_of(4) {
+            return ERR_BAD_WIDTH;
+        }
         let region = match self.regions.get(&region_id) {
             Some(r) => r,
             None => return ERR_BAD_ID,
@@ -389,6 +521,16 @@ impl DaemonSab {
 
 // ---- Platform-specific region creation -----------------------------
 
+fn build_anon_region(byte_length: usize) -> Result<Region, std::io::Error> {
+    let map = MmapMut::map_anon(byte_length)?;
+    Ok(Region {
+        map: Arc::new(map),
+        byte_length,
+        descriptor: String::new(),
+        owned: false,
+    })
+}
+
 /// Build a region backed by a *named* file in `/dev/shm` (or
 /// `$TMPDIR` fallback). The name is the `descriptor` returned to JS;
 /// worker subprocesses re-open by name via `open_region` since
@@ -415,22 +557,105 @@ fn build_region(byte_length: usize) -> Result<Region, std::io::Error> {
         map: Arc::new(map),
         byte_length,
         descriptor: path,
+        owned: true,
     })
 }
 
 #[cfg(unix)]
+fn shm_base_dir() -> std::path::PathBuf {
+    if std::path::Path::new("/dev/shm").is_dir() {
+        std::path::PathBuf::from("/dev/shm")
+    } else {
+        // $TMPDIR fallback. macOS uses `/var/folders/.../T/` per
+        // user; that's fine for SAB sharing as long as the parent
+        // and worker run as the same user (they do - workers
+        // inherit the parent's uid).
+        std::env::var("TMPDIR")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+    }
+}
+
+#[cfg(unix)]
+fn validate_shm_descriptor(descriptor: &str) -> Result<std::path::PathBuf, std::io::Error> {
+    use std::path::{Component, Path};
+
+    if descriptor.is_empty() || descriptor.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "invalid sab descriptor",
+        ));
+    }
+    let path = Path::new(descriptor);
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "sab descriptor must be an absolute normalized path",
+        ));
+    }
+    let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "sab descriptor missing filename",
+        )
+    })?;
+    if !file_name.starts_with(SAB_FILE_PREFIX) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "sab descriptor filename outside burn-sab- namespace",
+        ));
+    }
+    let base_canon = std::fs::canonicalize(shm_base_dir())?;
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "sab descriptor missing parent",
+        )
+    })?;
+    let parent_canon = std::fs::canonicalize(parent)?;
+    if parent_canon != base_canon {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "sab descriptor outside shm directory",
+        ));
+    }
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "sab descriptor must be a regular non-symlink file",
+        ));
+    }
+    Ok(parent_canon.join(file_name))
+}
+
+#[cfg(unix)]
 fn open_region(descriptor: &str, byte_length: usize) -> Result<Region, std::io::Error> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let validated = validate_shm_descriptor(descriptor)?;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(descriptor)?;
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&validated)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || meta.len() < byte_length as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "sab descriptor is not a regular file of sufficient length",
+        ));
+    }
     let mut opts = MmapOptions::new();
     opts.len(byte_length);
     let map = unsafe { opts.map_mut(&file)? };
     Ok(Region {
         map: Arc::new(map),
         byte_length,
-        descriptor: descriptor.to_string(),
+        descriptor: validated.to_string_lossy().into_owned(),
+        owned: false,
     })
 }
 
@@ -448,33 +673,15 @@ fn unique_shm_path() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    let base: String = if std::path::Path::new("/dev/shm").is_dir() {
-        "/dev/shm".to_string()
-    } else {
-        // $TMPDIR fallback. macOS uses `/var/folders/.../T/` per
-        // user; that's fine for SAB sharing as long as the parent
-        // and worker run as the same user (they do - workers
-        // inherit the parent's uid).
-        std::env::var("TMPDIR")
-            .ok()
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| "/tmp".to_string())
-    };
-    format!("{base}/burn-sab-{pid}-{now_ns}-{n}")
+    let base = shm_base_dir();
+    base.join(format!("{SAB_FILE_PREFIX}{pid}-{now_ns}-{n}"))
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[cfg(windows)]
 fn build_region(byte_length: usize) -> Result<Region, std::io::Error> {
-    // Cross-platform fallback for Windows: anonymous map. Cross-
-    // process sharing on Windows uses CreateFileMapping with a
-    // named object - that's the next iteration. Single-process
-    // SAB still works via the Arc-shared mmap.
-    let map = MmapMut::map_anon(byte_length)?;
-    Ok(Region {
-        map: Arc::new(map),
-        byte_length,
-        descriptor: String::new(),
-    })
+    build_anon_region(byte_length)
 }
 
 #[cfg(windows)]

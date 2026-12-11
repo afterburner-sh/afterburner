@@ -9,7 +9,9 @@
 //! last-error slot consulted by `afterburner:host` imports.
 
 use afterburner_core::{HostContext, Manifold, SharedStateStore};
+#[cfg(feature = "node-crypto")]
 use afterburner_node_compat::hash_handles::HashHandleStore;
+#[cfg(feature = "node-crypto")]
 use afterburner_node_compat::sign_handles::SignHandleStore;
 use afterburner_wasi_host::p1::WasiP1Ctx;
 use afterburner_wasi_host::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
@@ -66,6 +68,20 @@ pub struct HostState {
     /// `HostState` build time). Bounds the stdout capture and the
     /// `host_raw_output` reply alike.
     pub output_ceiling: usize,
+    /// Configured memory cap (`FuelGauge::memory_bytes`), consulted by
+    /// host imports that allocate host-side buffers on the guest's behalf
+    /// (`DaemonSab`, `WasmLoader`, `zlib`, `fs_chunks`, shadows).
+    pub memory_bytes: Option<usize>,
+    /// Wall-clock deadline (`Instant::now() + FuelGauge::timeout_ms`),
+    /// populated by `chamber::prepare_store` so blocking or nested-WASM
+    /// host imports cannot outlive the caller's timeout.
+    pub deadline: Option<Instant>,
+    /// Whether `FuelGauge::fuel` was explicitly bounded (`Some(_)`) for
+    /// this call. Distinguishes a real fuel cap from the `u64::MAX`
+    /// sentinel loaded into Wasmtime when fuel is unlimited, so nested
+    /// WebAssembly only enables coarse-grain fuel callbacks when a fuel
+    /// budget is active.
+    pub fuel_bounded: bool,
     pub limits: StoreLimits,
     /// Mirrors `FuelGauge::limiter_tripped` (set by
     /// `chamber::prepare_store` from the call's `FuelGauge`, the one
@@ -81,9 +97,11 @@ pub struct HostState {
     pub host_context: Option<Arc<dyn HostContext>>,
     /// Per-store streaming sign/verify handle store. Lives for the
     /// thrust's duration and is dropped with the `Store`.
+    #[cfg(feature = "node-crypto")]
     pub sign_handles: SignHandleStore,
     /// Per-store streaming createHash / createHmac handle store. Same
     /// lifetime as `sign_handles`.
+    #[cfg(feature = "node-crypto")]
     pub hash_handles: HashHandleStore,
     /// Detailed message for the last failed host call. The plugin reads
     /// this via the `host_last_error` import when a syscall returned a
@@ -256,12 +274,17 @@ impl HostState {
             stdout,
             stderr,
             output_ceiling,
+            memory_bytes,
+            deadline: None,
+            fuel_bounded: false,
             limits,
             limiter_tripped: None,
             manifold,
             state_store,
             host_context,
+            #[cfg(feature = "node-crypto")]
             sign_handles: SignHandleStore::new(),
+            #[cfg(feature = "node-crypto")]
             hash_handles: HashHandleStore::new(),
             last_error: String::new(),
             pending_input: Vec::new(),
@@ -284,12 +307,14 @@ impl HostState {
             daemon_http_outbound: None,
             #[cfg(feature = "daemon")]
             daemon_inspector: None,
-            daemon_sab: crate::daemon_sab::DaemonSab::new(),
+            daemon_sab: crate::daemon_sab::DaemonSab::with_max_bytes(memory_bytes),
             #[cfg(feature = "shadow-sqlite3")]
             sqlite3_shadow: Arc::new(
                 afterburner_node_compat::shadows::sqlite3::SqliteShadow::new(),
             ),
-            wasm_loader: Arc::new(crate::wasm_loader::WasmLoader::new()),
+            wasm_loader: Arc::new(crate::wasm_loader::WasmLoader::with_max_memory(
+                memory_bytes,
+            )),
             timers: Vec::new(),
             next_timer_id: 1,
             transpile_hook: None,
@@ -325,6 +350,30 @@ impl HostState {
 
     pub fn limiter(&mut self) -> &mut dyn ResourceLimiter {
         self
+    }
+
+    /// Rebind this store's `WasmLoader` to the combustor's governed nested
+    /// engine and epoch clock so nested WebAssembly honors `WasmConfig`
+    /// (`spawn_epoch_ticker`, `parallel_compilation`, `ticker_governance`)
+    /// without spawning an ungoverned background thread.
+    pub(crate) fn configure_wasm_loader(
+        &mut self,
+        engine: wasmtime::Engine,
+        epoch_clock: Option<Arc<crate::chamber::EpochClock>>,
+    ) {
+        self.wasm_loader = Arc::new(crate::wasm_loader::WasmLoader::with_engine(
+            engine,
+            epoch_clock,
+            self.memory_bytes,
+        ));
+    }
+
+    /// Remaining wall-clock budget until [`Self::deadline`], or `None` when
+    /// no timeout was configured for this invocation.
+    #[must_use]
+    pub fn remaining(&self) -> Option<std::time::Duration> {
+        self.deadline
+            .map(|d| d.saturating_duration_since(Instant::now()))
     }
 
     /// `true` when this call's output exceeded [`Self::output_ceiling`]

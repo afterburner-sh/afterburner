@@ -14,6 +14,26 @@ use flate2::read::{DeflateDecoder, GzDecoder};
 use flate2::write::{DeflateEncoder, GzEncoder};
 use std::io::{Read, Write};
 
+/// Default upper bound on decompressed output (16 MiB). Defends against
+/// zip/gzip/zstd/brotli decompression bombs exhausting host RAM outside
+/// the WASM linear-memory limiter.
+pub const DEFAULT_MAX_DECOMPRESS: usize = 16 * 1024 * 1024;
+
+fn read_capped<R: Read>(reader: R, max_output: usize, op: &str) -> Result<Vec<u8>> {
+    let limit = max_output.saturating_add(1) as u64;
+    let mut out = Vec::new();
+    reader
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|e| AfterburnerError::Host(format!("{op}: {e}")))?;
+    if out.len() > max_output {
+        return Err(AfterburnerError::Host(format!(
+            "{op}: decompressed output exceeds {max_output} byte limit"
+        )));
+    }
+    Ok(out)
+}
+
 pub fn deflate_sync(data: &[u8]) -> Result<Vec<u8>> {
     let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
     enc.write_all(data)
@@ -23,11 +43,11 @@ pub fn deflate_sync(data: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub fn inflate_sync(data: &[u8]) -> Result<Vec<u8>> {
-    let mut dec = DeflateDecoder::new(data);
-    let mut out = Vec::with_capacity(data.len() * 2);
-    dec.read_to_end(&mut out)
-        .map_err(|e| AfterburnerError::Host(format!("zlib.inflateSync: {e}")))?;
-    Ok(out)
+    inflate_sync_capped(data, DEFAULT_MAX_DECOMPRESS)
+}
+
+pub fn inflate_sync_capped(data: &[u8], max_output: usize) -> Result<Vec<u8>> {
+    read_capped(DeflateDecoder::new(data), max_output, "zlib.inflateSync")
 }
 
 pub fn gzip_sync(data: &[u8]) -> Result<Vec<u8>> {
@@ -39,11 +59,11 @@ pub fn gzip_sync(data: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub fn gunzip_sync(data: &[u8]) -> Result<Vec<u8>> {
-    let mut dec = GzDecoder::new(data);
-    let mut out = Vec::with_capacity(data.len() * 2);
-    dec.read_to_end(&mut out)
-        .map_err(|e| AfterburnerError::Host(format!("zlib.gunzipSync: {e}")))?;
-    Ok(out)
+    gunzip_sync_capped(data, DEFAULT_MAX_DECOMPRESS)
+}
+
+pub fn gunzip_sync_capped(data: &[u8], max_output: usize) -> Result<Vec<u8>> {
+    read_capped(GzDecoder::new(data), max_output, "zlib.gunzipSync")
 }
 
 /// `zlib.zstdCompressSync` (Node 24+ stable). Default compression
@@ -56,8 +76,13 @@ pub fn zstd_compress_sync(data: &[u8]) -> Result<Vec<u8>> {
 
 /// `zlib.zstdDecompressSync` (Node 24+ stable).
 pub fn zstd_decompress_sync(data: &[u8]) -> Result<Vec<u8>> {
-    zstd::stream::decode_all(data)
-        .map_err(|e| AfterburnerError::Host(format!("zlib.zstdDecompressSync: {e}")))
+    zstd_decompress_sync_capped(data, DEFAULT_MAX_DECOMPRESS)
+}
+
+pub fn zstd_decompress_sync_capped(data: &[u8], max_output: usize) -> Result<Vec<u8>> {
+    let dec = zstd::stream::read::Decoder::new(data)
+        .map_err(|e| AfterburnerError::Host(format!("zlib.zstdDecompressSync: {e}")))?;
+    read_capped(dec, max_output, "zlib.zstdDecompressSync")
 }
 
 /// `zlib.brotliCompressSync` - pure-Rust brotli encoder. Quality 4
@@ -83,9 +108,10 @@ pub fn brotli_compress_sync(data: &[u8]) -> Result<Vec<u8>> {
 
 /// `zlib.brotliDecompressSync`.
 pub fn brotli_decompress_sync(data: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(data.len() * 2);
-    let mut reader = data;
-    brotli::BrotliDecompress(&mut reader, &mut out)
-        .map_err(|e| AfterburnerError::Host(format!("zlib.brotliDecompressSync: {e}")))?;
-    Ok(out)
+    brotli_decompress_sync_capped(data, DEFAULT_MAX_DECOMPRESS)
+}
+
+pub fn brotli_decompress_sync_capped(data: &[u8], max_output: usize) -> Result<Vec<u8>> {
+    let dec = brotli::Decompressor::new(data, 4096);
+    read_capped(dec, max_output, "zlib.brotliDecompressSync")
 }
