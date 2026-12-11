@@ -21,6 +21,7 @@
 //! dedicated single-test integration binary, is nothing.
 #![cfg(target_os = "linux")]
 
+use afterburner_core::Combustor;
 use afterburner_wasi::{WasmCombustor, WasmConfig};
 
 /// Zero-import WAT module, several exported functions so a real compile
