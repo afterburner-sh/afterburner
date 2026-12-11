@@ -82,6 +82,7 @@ __register_module('dgram', function(module, exports, require) {
         var fn;
         try { fn = ensureHost('bind'); }
         catch (e) {
+            this._lastBindError = e;
             var self0 = this;
             Promise.resolve().then(function() { try { self0.emit('error', e); } catch (_) {} });
             if (typeof callback === 'function') Promise.resolve().then(function() { callback(e); });
@@ -90,6 +91,7 @@ __register_module('dgram', function(module, exports, require) {
         var rc = fn(String(address), port);
         if (rc < 0) {
             var err = makeError(rc, 'dgram.bind');
+            this._lastBindError = err;
             var self = this;
             Promise.resolve().then(function() { try { self.emit('error', err); } catch (_) {} });
             if (typeof callback === 'function') Promise.resolve().then(function() { callback(err); });
@@ -132,10 +134,18 @@ __register_module('dgram', function(module, exports, require) {
         }
         address = address || (this.type === 'udp6' ? '::1' : '127.0.0.1');
         if (!this._bound) {
+            this._lastBindError = null;
             // Implicit bind to ephemeral port — matches Node.
             try { this.bind(0); }
             catch (e) {
                 if (callback) Promise.resolve().then(function() { callback(e); });
+                return;
+            }
+            if (!this._bound) {
+                if (callback && this._lastBindError) {
+                    var berr = this._lastBindError;
+                    Promise.resolve().then(function() { callback(berr); });
+                }
                 return;
             }
         }

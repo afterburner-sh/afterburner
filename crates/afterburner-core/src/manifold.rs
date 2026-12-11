@@ -103,6 +103,17 @@ pub struct Manifold {
     pub net: NetAccess,
     pub crypto: bool,
     pub child_process: bool,
+    /// Whether `worker_threads` (and cross-process SharedArrayBuffer attach)
+    /// may spawn or attach to worker subprocesses. Separate from
+    /// [`Self::child_process`] so `--allow-worker` never enables arbitrary
+    /// `child_process.execSync` commands.
+    ///
+    /// `#[serde(default, skip_serializing_if = "std::ops::Not::not")]` so
+    /// manifolds serialized before this field existed deserialize unchanged
+    /// (absent = `false`, never widened) and sealed `.afb` archives keep
+    /// byte-identical digests.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker: bool,
     pub env: EnvAccess,
     /// Whether `process.exit()` terminates the script early. When `false`,
     /// `process.exit(code)` throws instead, so the host always receives
@@ -139,6 +150,7 @@ impl Manifold {
             net: NetAccess::None,
             crypto: false,
             child_process: false,
+            worker: false,
             env: EnvAccess::None,
             allow_exit: false,
             http_timeout_ms: None,
@@ -148,20 +160,35 @@ impl Manifold {
 
     /// Returns `true` when every capability axis is at its sealed (no-grant)
     /// default: `fs None`, `net None`, `crypto false`, `child_process false`,
-    /// `env None`, `allow_exit false`, `listen None`, and `http_timeout_ms`
-    /// is `None`. This is the exact profile the self-contained WASM flavor
-    /// (`wasm32-wasip1`) targets, so `burn compile` uses this predicate to
-    /// decide whether ahead-of-time compilation is applicable.
+    /// `worker false`, `env None`, `allow_exit false`, `listen None`, and
+    /// `http_timeout_ms` is `None`. This is the exact profile the self-contained
+    /// WASM flavor (`wasm32-wasip1`) targets, so `burn compile` uses this
+    /// predicate to decide whether ahead-of-time compilation is applicable.
     #[must_use]
     pub fn is_sealed(&self) -> bool {
         matches!(self.fs, FsAccess::None)
             && matches!(self.net, NetAccess::None)
             && !self.crypto
             && !self.child_process
+            && !self.worker
             && matches!(self.env, EnvAccess::None)
             && !self.allow_exit
             && self.http_timeout_ms.is_none()
             && matches!(self.listen, ListenAccess::None)
+    }
+
+    /// Returns `true` when every capability axis matches [`Manifold::open`].
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        matches!(&self.fs, FsAccess::ReadWrite(roots) if roots.is_empty())
+            && matches!(&self.net, NetAccess::OutboundFull(None))
+            && matches!(&self.env, EnvAccess::Full)
+            && matches!(&self.listen, ListenAccess::Any)
+            && self.crypto
+            && self.child_process
+            && self.worker
+            && self.allow_exit
+            && self.http_timeout_ms.is_none()
     }
 
     /// Full capabilities - every flap open. Only appropriate for
@@ -172,6 +199,7 @@ impl Manifold {
             net: NetAccess::OutboundFull(None),
             crypto: true,
             child_process: true,
+            worker: true,
             env: EnvAccess::Full,
             allow_exit: true,
             http_timeout_ms: None,
@@ -211,6 +239,10 @@ mod tests {
         assert!(!m.is_sealed(), "child_process grant should unseal");
 
         let mut m = Manifold::sealed();
+        m.worker = true;
+        assert!(!m.is_sealed(), "worker grant should unseal");
+
+        let mut m = Manifold::sealed();
         m.allow_exit = true;
         assert!(!m.is_sealed(), "allow_exit should unseal");
 
@@ -242,9 +274,11 @@ mod tests {
         assert!(matches!(m.net, NetAccess::None));
         assert!(!m.crypto);
         assert!(!m.child_process);
+        assert!(!m.worker);
         assert!(matches!(m.env, EnvAccess::None));
         assert!(!m.allow_exit);
         assert!(matches!(m.listen, ListenAccess::None));
+        assert!(!m.is_open());
     }
 
     #[test]
@@ -254,9 +288,11 @@ mod tests {
         assert!(matches!(m.net, NetAccess::OutboundFull(_)));
         assert!(m.crypto);
         assert!(m.child_process);
+        assert!(m.worker);
         assert!(matches!(m.env, EnvAccess::Full));
         assert!(m.allow_exit);
         assert!(matches!(m.listen, ListenAccess::Any));
+        assert!(m.is_open());
     }
 
     #[test]

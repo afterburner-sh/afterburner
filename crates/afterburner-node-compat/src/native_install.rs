@@ -485,12 +485,20 @@ pub fn register_native_builtins(ctx: &Ctx<'_>) -> Result<(), AfterburnerError> {
     .map_err(err_to_ab)?;
     g.set(
         "__host_os_hostname",
-        Function::new(ctx.clone(), os_host::hostname).map_err(err_to_ab)?,
+        Function::new(ctx.clone(), || {
+            active_manifold::with(|m| Ok(os_host::hostname_for(&m.env)))
+                .unwrap_or_else(|_| "afterburner".into())
+        })
+        .map_err(err_to_ab)?,
     )
     .map_err(err_to_ab)?;
     g.set(
         "__host_os_tmpdir",
-        Function::new(ctx.clone(), os_host::tmpdir).map_err(err_to_ab)?,
+        Function::new(ctx.clone(), || {
+            active_manifold::with(|m| Ok(os_host::tmpdir_for(&m.env)))
+                .unwrap_or_else(|_| "/tmp".into())
+        })
+        .map_err(err_to_ab)?,
     )
     .map_err(err_to_ab)?;
     g.set(
@@ -500,7 +508,11 @@ pub fn register_native_builtins(ctx: &Ctx<'_>) -> Result<(), AfterburnerError> {
     .map_err(err_to_ab)?;
     g.set(
         "__host_os_home_dir",
-        Function::new(ctx.clone(), os_host::home_dir).map_err(err_to_ab)?,
+        Function::new(ctx.clone(), || {
+            active_manifold::with(|m| Ok(os_host::home_dir_for(&m.env)))
+                .unwrap_or_else(|_| "/".into())
+        })
+        .map_err(err_to_ab)?,
     )
     .map_err(err_to_ab)?;
 
@@ -647,6 +659,15 @@ pub fn register_native_builtins(ctx: &Ctx<'_>) -> Result<(), AfterburnerError> {
     g.set(
         "__host_crypto_sign_open",
         Function::new(ctx.clone(), |ctx: Ctx<'_>, algo: String| {
+            active_manifold::with(|m| {
+                if !m.crypto {
+                    return Err(AfterburnerError::PermissionDenied(
+                        "crypto.createSign".into(),
+                    ));
+                }
+                Ok(())
+            })
+            .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
             let id = SIGN_HANDLES
                 .with(|s| s.open(&algo))
                 .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
