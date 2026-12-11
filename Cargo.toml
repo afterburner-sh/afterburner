@@ -161,7 +161,7 @@ crossterm = "0.29"
 # prompt rendering (no editor/fuzzy/history extras).
 dialoguer = { version = "0.12", default-features = false }
 
-wasmtime = { version = "49", default-features = false, features = [
+wasmtime = { version = "51", default-features = false, features = [
     "runtime",
     "std",
     "cranelift",

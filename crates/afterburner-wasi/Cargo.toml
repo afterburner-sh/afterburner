@@ -137,7 +137,7 @@ sha1 = { workspace = true, optional = true }
 quinn = { workspace = true, optional = true }
 h3 = { workspace = true, optional = true }
 h3-quinn = { workspace = true, optional = true }
-wasmparser = "0.260.0"
+wasmparser = "0.263.0"
 flate2.workspace = true
 # Runtime, not build-only: the lazy runtime-bundle fetch into `~/.burn`
 # (`bundle_fetch.rs`, `#[path]`-included into `src/lib.rs`) downloads the stock
@@ -173,12 +173,12 @@ rand.workspace = true
 # Compile WAT (WebAssembly text format) to bytes inside tests so we
 # don't have to hand-encode binary fixtures.
 wat.workspace = true
-wasmtime = { version = "49", default-features = false, features = ["wat"] }
+wasmtime = { version = "51", default-features = false, features = ["wat"] }
 # B7 tls -- generate self-signed certs in unit tests for the
 # server-config builder.
 rcgen = { workspace = true }
 # Binary instrumentation for wasm rewrite probes (e.g. instrument_sp).
-wasm-encoder = { version = "0.260", features = ["wasmparser"] }
+wasm-encoder = { version = "0.263", features = ["wasmparser"] }
 
 [build-dependencies]
 # The build script `#[path]`-includes the SAME `bundle_fetch.rs` engine the

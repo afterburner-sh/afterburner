@@ -96,12 +96,12 @@ fn setup() -> (Store<EmbedderState>, Instance) {
     let mut store = Store::new(&engine, EmbedderState::for_emscripten());
 
     // env.memory (4 pages) and env.__indirect_function_table (8 slots).
-    let mem_ty = wasmtime::MemoryType::new(4, None);
+    let mem_ty = wasmtime::MemoryType::new(4, None).expect("memory type");
     let memory = wasmtime::Memory::new(&mut store, mem_ty).expect("memory");
     linker.define(&mut store, "env", "memory", memory).unwrap();
     store.data_mut().pyodide_memory = Some(memory);
 
-    let tbl_ty = wasmtime::TableType::new(wasmtime::RefType::FUNCREF, 8, None);
+    let tbl_ty = wasmtime::TableType::new(wasmtime::RefType::FUNCREF, 8, None).expect("table type");
     let table = wasmtime::Table::new(&mut store, tbl_ty, Ref::Func(None)).expect("table");
     linker
         .define(&mut store, "env", "__indirect_function_table", table)

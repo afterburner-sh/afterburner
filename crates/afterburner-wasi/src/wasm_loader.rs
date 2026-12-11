@@ -1276,11 +1276,14 @@ impl WasmLoader {
             "externref" => wasmtime::Ref::Extern(None),
             _ => wasmtime::Ref::Func(None),
         };
-        let t = match wasmtime::Table::new(
-            &mut store,
-            wasmtime::TableType::new(ref_ty, initial, maximum),
-            init,
-        ) {
+        let table_ty = match wasmtime::TableType::new(ref_ty, initial, maximum) {
+            Ok(ty) => ty,
+            Err(e) => {
+                self.standalone.table_count.fetch_sub(1, Ordering::AcqRel);
+                return Err(AfterburnerError::Host(format!("TableType::new: {e}")));
+            }
+        };
+        let t = match wasmtime::Table::new(&mut store, table_ty, init) {
             Ok(t) => t,
             Err(e) => {
                 self.standalone.table_count.fetch_sub(1, Ordering::AcqRel);
