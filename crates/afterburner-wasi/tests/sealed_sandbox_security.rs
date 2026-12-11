@@ -438,10 +438,17 @@ fn zlib_gunzip_bomb_is_rejected_cleanly() {
         "24 MiB gzip bomb should be rejected: {out}"
     );
     let err = out["err"].as_str().unwrap_or("").to_lowercase();
-    assert!(
-        err.contains("exceeds") || err.contains("limit"),
-        "expected limit error; got {err}"
-    );
+    if cfg!(feature = "node-zlib") {
+        assert!(
+            err.contains("exceeds") || err.contains("limit"),
+            "expected limit error; got {err}"
+        );
+    } else {
+        assert!(
+            err.contains("node-zlib"),
+            "expected node-zlib feature-disabled error; got {err}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1004,6 +1011,7 @@ fn columnar_reply_enforces_output_bytes_ceiling() {
 // 15. Abandoned crypto.createHash handles do not permanently brick createHash
 // ---------------------------------------------------------------------
 
+#[cfg(feature = "node-crypto")]
 #[test]
 fn abandoned_create_hash_handles_beyond_cap_do_not_brick_create_hash() {
     let c = combustor();

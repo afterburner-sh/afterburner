@@ -27,10 +27,13 @@ use afterburner_core::effect::{
     process_target,
 };
 use afterburner_core::host::HttpMethod;
-use afterburner_node_compat::{
-    child_process_host, crypto_host, dns_host, fs_host, http_host, os_host, prime_host,
-    subtle_host, v8_host, zlib_host,
-};
+#[cfg(feature = "node-dns")]
+use afterburner_node_compat::dns_host;
+#[cfg(feature = "node-zlib")]
+use afterburner_node_compat::zlib_host;
+use afterburner_node_compat::{child_process_host, fs_host, http_host, os_host, v8_host};
+#[cfg(feature = "node-crypto")]
+use afterburner_node_compat::{crypto_host, prime_host, subtle_host};
 use afterburner_wasi_host::I32Exit;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -49,6 +52,7 @@ pub fn register(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> 
     wrap_fs(linker)?;
     wrap_fs_chunks(linker)?;
     wrap_crypto(linker)?;
+    wrap_http3_and_v8(linker)?;
     wrap_crypto_ciphers(linker)?;
     wrap_crypto_kdfs(linker)?;
     wrap_crypto_signing(linker)?;
@@ -1406,6 +1410,115 @@ fn wrap_fs(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
 
 // ---- crypto --------------------------------------------------------------
 
+/// CSPRNG host import backed unconditionally by `getrandom` (already a
+/// non-optional dependency of `afterburner-wasi`), gated by `Manifold::crypto`.
+/// Keeping this real even when `node-crypto` is disabled prevents crypto-granted
+/// slim embedders from silently degrading WebCrypto randomness to `Math.random`.
+fn wrap_crypto_random_bytes(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
+    linker
+        .func_wrap(
+            NS,
+            "host_crypto_random_bytes",
+            |mut caller: Caller<'_, HostState>, len: u32, out_ptr: i32, out_cap: i32| -> i32 {
+                if !caller.data().manifold.crypto {
+                    return map_err(
+                        &mut caller,
+                        AfterburnerError::PermissionDenied("crypto.randomBytes".into()),
+                    );
+                }
+                let Some(memory) = guest_memory(&mut caller) else {
+                    return E_OTHER;
+                };
+                let hex_len = (len as usize).saturating_mul(2);
+                if out_cap < 0 || hex_len > out_cap as usize {
+                    record(&mut caller, &format!("output {hex_len} > cap {out_cap}"));
+                    return E_BUF_TOO_SMALL;
+                }
+                let mut bytes = vec![0u8; len as usize];
+                if let Err(e) = getrandom::getrandom(&mut bytes) {
+                    return map_err(
+                        &mut caller,
+                        AfterburnerError::Host(format!("getrandom: {e}")),
+                    );
+                }
+                let hex = hex::encode(&bytes);
+                write_out(&mut caller, &memory, out_ptr, out_cap, hex.as_bytes())
+            },
+        )
+        .map_err(link_err)?;
+    Ok(())
+}
+
+#[cfg(not(feature = "node-crypto"))]
+fn deny_no_crypto(caller: &mut Caller<'_, HostState>) -> i32 {
+    if !caller.data().manifold.crypto {
+        caller.data_mut().last_error =
+            "permission denied: crypto is not granted by the manifold".into();
+        E_PERMISSION
+    } else {
+        caller.data_mut().last_error = "node:crypto requires the `node-crypto` feature".into();
+        E_OTHER
+    }
+}
+
+#[cfg(not(feature = "node-crypto"))]
+fn wrap_crypto(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
+    linker
+        .func_wrap(
+            NS,
+            "host_crypto_hash",
+            |mut caller: Caller<'_, HostState>,
+             _algo_ptr: i32,
+             _algo_len: i32,
+             _data_ptr: i32,
+             _data_len: i32,
+             _out_ptr: i32,
+             _out_cap: i32|
+             -> i32 { deny_no_crypto(&mut caller) },
+        )
+        .map_err(link_err)?;
+    wrap_crypto_random_bytes(linker)?;
+    linker
+        .func_wrap(
+            NS,
+            "host_crypto_subtle_op",
+            |mut caller: Caller<'_, HostState>,
+             _op_ptr: i32,
+             _op_len: i32,
+             _args_ptr: i32,
+             _args_len: i32,
+             _out_ptr: i32,
+             _out_cap: i32|
+             -> i32 { deny_no_crypto(&mut caller) },
+        )
+        .map_err(link_err)?;
+    linker
+        .func_wrap(
+            NS,
+            "host_crypto_check_prime",
+            |mut caller: Caller<'_, HostState>,
+             _cand_ptr: i32,
+             _cand_len: i32,
+             _checks: u32|
+             -> i32 { deny_no_crypto(&mut caller) },
+        )
+        .map_err(link_err)?;
+    linker
+        .func_wrap(
+            NS,
+            "host_crypto_generate_prime",
+            |mut caller: Caller<'_, HostState>,
+             _bits: u32,
+             _safe: i32,
+             _out_ptr: i32,
+             _out_cap: i32|
+             -> i32 { deny_no_crypto(&mut caller) },
+        )
+        .map_err(link_err)?;
+    Ok(())
+}
+
+#[cfg(feature = "node-crypto")]
 fn wrap_crypto(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
     linker
         .func_wrap(
@@ -1445,25 +1558,7 @@ fn wrap_crypto(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
         )
         .map_err(link_err)?;
 
-    linker
-        .func_wrap(
-            NS,
-            "host_crypto_random_bytes",
-            |mut caller: Caller<'_, HostState>, len: u32, out_ptr: i32, out_cap: i32| -> i32 {
-                let Some(memory) = guest_memory(&mut caller) else {
-                    return E_OTHER;
-                };
-                let m = caller.data().manifold.clone();
-                match crypto_host::random_bytes(len as usize, &m) {
-                    Ok(bytes) => {
-                        let hex = hex::encode(&bytes);
-                        write_out(&mut caller, &memory, out_ptr, out_cap, hex.as_bytes())
-                    }
-                    Err(e) => map_err(&mut caller, e),
-                }
-            },
-        )
-        .map_err(link_err)?;
+    wrap_crypto_random_bytes(linker)?;
 
     linker
         .func_wrap(
@@ -1525,6 +1620,37 @@ fn wrap_crypto(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
         )
         .map_err(link_err)?;
 
+    linker
+        .func_wrap(
+            NS,
+            "host_crypto_generate_prime",
+            |mut caller: Caller<'_, HostState>,
+             bits: u32,
+             safe: i32,
+             out_ptr: i32,
+             out_cap: i32|
+             -> i32 {
+                let Some(memory) = guest_memory(&mut caller) else {
+                    return E_OTHER;
+                };
+                let m = caller.data().manifold.clone();
+                match prime_host::generate_prime(bits as usize, safe != 0, &m) {
+                    Ok(bytes) => {
+                        // Hex-encode the BE bytes so JS gets a string -
+                        // matches the convention used by `host_crypto_hash`.
+                        let hex = hex::encode(&bytes);
+                        write_out(&mut caller, &memory, out_ptr, out_cap, hex.as_bytes())
+                    }
+                    Err(e) => map_err(&mut caller, e),
+                }
+            },
+        )
+        .map_err(link_err)?;
+
+    Ok(())
+}
+
+fn wrap_http3_and_v8(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
     // HTTP/3 listen - two host imports, one to stash the cert+key
     // strings, one to bind. Splitting them keeps the wasm trampoline
     // signature small (single u32 vs five mixed-i32-and-u32 args)
@@ -1755,33 +1881,6 @@ fn wrap_crypto(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
                 };
                 match v8_host::deserialize_to_json(&b64) {
                     Ok(json) => write_out(&mut caller, &memory, out_ptr, out_cap, json.as_bytes()),
-                    Err(e) => map_err(&mut caller, e),
-                }
-            },
-        )
-        .map_err(link_err)?;
-
-    linker
-        .func_wrap(
-            NS,
-            "host_crypto_generate_prime",
-            |mut caller: Caller<'_, HostState>,
-             bits: u32,
-             safe: i32,
-             out_ptr: i32,
-             out_cap: i32|
-             -> i32 {
-                let Some(memory) = guest_memory(&mut caller) else {
-                    return E_OTHER;
-                };
-                let m = caller.data().manifold.clone();
-                match prime_host::generate_prime(bits as usize, safe != 0, &m) {
-                    Ok(bytes) => {
-                        // Hex-encode the BE bytes so JS gets a string -
-                        // matches the convention used by `host_crypto_hash`.
-                        let hex = hex::encode(&bytes);
-                        write_out(&mut caller, &memory, out_ptr, out_cap, hex.as_bytes())
-                    }
                     Err(e) => map_err(&mut caller, e),
                 }
             },
@@ -2103,6 +2202,64 @@ pub(crate) fn wrap_http(linker: &mut Linker<HostState>) -> Result<(), Afterburne
 // `[["fragment", ...]]`). The plugin's polyfill JSON.parse's the
 // payload before handing it to user callbacks.
 
+#[cfg(not(feature = "node-dns"))]
+fn deny_no_dns(caller: &mut Caller<'_, HostState>) -> i32 {
+    if matches!(
+        caller.data().manifold.net,
+        afterburner_core::NetAccess::None
+    ) {
+        caller.data_mut().last_error =
+            "permission denied: network access is not granted by the manifold".into();
+        E_PERMISSION
+    } else {
+        caller.data_mut().last_error = "node:dns requires the `node-dns` feature".into();
+        E_OTHER
+    }
+}
+
+#[cfg(not(feature = "node-dns"))]
+fn wrap_dns(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
+    linker
+        .func_wrap(
+            NS,
+            "host_dns_lookup",
+            |mut caller: Caller<'_, HostState>,
+             _ptr: i32,
+             _len: i32,
+             _out_ptr: i32,
+             _out_cap: i32|
+             -> i32 { deny_no_dns(&mut caller) },
+        )
+        .map_err(link_err)?;
+    for name in [
+        "host_dns_resolve4",
+        "host_dns_resolve6",
+        "host_dns_resolve_cname",
+        "host_dns_resolve_ns",
+        "host_dns_reverse",
+        "host_dns_resolve_soa",
+        "host_dns_resolve_mx",
+        "host_dns_resolve_txt",
+    ] {
+        linker
+            .func_wrap(
+                NS,
+                name,
+                |mut caller: Caller<'_, HostState>,
+                 _ptr: i32,
+                 _len: i32,
+                 _servers_ptr: i32,
+                 _servers_len: i32,
+                 _out_ptr: i32,
+                 _out_cap: i32|
+                 -> i32 { deny_no_dns(&mut caller) },
+            )
+            .map_err(link_err)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "node-dns")]
 fn wrap_dns(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
     linker
         .func_wrap(
@@ -2486,9 +2643,59 @@ fn wrap_fs_chunks(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError
 
 // ---- crypto ciphers + KDFs -----------------------------------------------
 
+#[cfg(feature = "node-crypto")]
 type GcmSig = (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32);
+#[cfg(feature = "node-crypto")]
 type CbcSig = (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32);
 
+#[cfg(not(feature = "node-crypto"))]
+fn wrap_crypto_ciphers(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
+    for name in ["host_crypto_aes_gcm_encrypt", "host_crypto_aes_gcm_decrypt"] {
+        linker
+            .func_wrap(
+                NS,
+                name,
+                |mut caller: Caller<'_, HostState>,
+                 _algo_ptr: i32,
+                 _algo_len: i32,
+                 _key_ptr: i32,
+                 _key_len: i32,
+                 _nonce_ptr: i32,
+                 _nonce_len: i32,
+                 _data_ptr: i32,
+                 _data_len: i32,
+                 _aad_ptr: i32,
+                 _aad_len: i32,
+                 _out_ptr: i32,
+                 _out_cap: i32|
+                 -> i32 { deny_no_crypto(&mut caller) },
+            )
+            .map_err(link_err)?;
+    }
+    for name in ["host_crypto_aes_cbc_encrypt", "host_crypto_aes_cbc_decrypt"] {
+        linker
+            .func_wrap(
+                NS,
+                name,
+                |mut caller: Caller<'_, HostState>,
+                 _algo_ptr: i32,
+                 _algo_len: i32,
+                 _key_ptr: i32,
+                 _key_len: i32,
+                 _iv_ptr: i32,
+                 _iv_len: i32,
+                 _data_ptr: i32,
+                 _data_len: i32,
+                 _out_ptr: i32,
+                 _out_cap: i32|
+                 -> i32 { deny_no_crypto(&mut caller) },
+            )
+            .map_err(link_err)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "node-crypto")]
 fn wrap_crypto_ciphers(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
     for (name, encrypt) in [
         ("host_crypto_aes_gcm_encrypt", true),
@@ -2649,6 +2856,48 @@ fn wrap_crypto_ciphers(linker: &mut Linker<HostState>) -> Result<(), Afterburner
     Ok(())
 }
 
+#[cfg(not(feature = "node-crypto"))]
+fn wrap_crypto_kdfs(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
+    linker
+        .func_wrap(
+            NS,
+            "host_crypto_pbkdf2_sync",
+            |mut caller: Caller<'_, HostState>,
+             _digest_ptr: i32,
+             _digest_len: i32,
+             _password_ptr: i32,
+             _password_len: i32,
+             _salt_ptr: i32,
+             _salt_len: i32,
+             _iters: u32,
+             _key_len: u32,
+             _out_ptr: i32,
+             _out_cap: i32|
+             -> i32 { deny_no_crypto(&mut caller) },
+        )
+        .map_err(link_err)?;
+    linker
+        .func_wrap(
+            NS,
+            "host_crypto_scrypt_sync",
+            |mut caller: Caller<'_, HostState>,
+             _password_ptr: i32,
+             _password_len: i32,
+             _salt_ptr: i32,
+             _salt_len: i32,
+             _n: u32,
+             _r: u32,
+             _p: u32,
+             _key_len: u32,
+             _out_ptr: i32,
+             _out_cap: i32|
+             -> i32 { deny_no_crypto(&mut caller) },
+        )
+        .map_err(link_err)?;
+    Ok(())
+}
+
+#[cfg(feature = "node-crypto")]
 fn wrap_crypto_kdfs(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
     linker
         .func_wrap(
@@ -2759,6 +3008,44 @@ fn wrap_crypto_kdfs(linker: &mut Linker<HostState>) -> Result<(), AfterburnerErr
 
 // ---- crypto signing (RSA + ECDSA) ---------------------------------------
 
+#[cfg(not(feature = "node-crypto"))]
+fn wrap_crypto_signing(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
+    linker
+        .func_wrap(
+            NS,
+            "host_crypto_sign",
+            |mut caller: Caller<'_, HostState>,
+             _algo_ptr: i32,
+             _algo_len: i32,
+             _key_ptr: i32,
+             _key_len: i32,
+             _data_ptr: i32,
+             _data_len: i32,
+             _out_ptr: i32,
+             _out_cap: i32|
+             -> i32 { deny_no_crypto(&mut caller) },
+        )
+        .map_err(link_err)?;
+    linker
+        .func_wrap(
+            NS,
+            "host_crypto_verify",
+            |mut caller: Caller<'_, HostState>,
+             _algo_ptr: i32,
+             _algo_len: i32,
+             _key_ptr: i32,
+             _key_len: i32,
+             _data_ptr: i32,
+             _data_len: i32,
+             _sig_ptr: i32,
+             _sig_len: i32|
+             -> i32 { deny_no_crypto(&mut caller) },
+        )
+        .map_err(link_err)?;
+    Ok(())
+}
+
+#[cfg(feature = "node-crypto")]
 fn wrap_crypto_signing(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
     linker
         .func_wrap(
@@ -2860,6 +3147,63 @@ fn wrap_crypto_signing(linker: &mut Linker<HostState>) -> Result<(), Afterburner
 
 // ---- streaming sign / verify --------------------------------------------
 
+#[cfg(not(feature = "node-crypto"))]
+fn wrap_crypto_signing_streaming(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
+    linker
+        .func_wrap(
+            NS,
+            "host_crypto_sign_open",
+            |mut caller: Caller<'_, HostState>, _algo_ptr: i32, _algo_len: i32| -> i64 {
+                let _ = deny_no_crypto(&mut caller);
+                0
+            },
+        )
+        .map_err(link_err)?;
+    linker
+        .func_wrap(
+            NS,
+            "host_crypto_sign_update",
+            |mut caller: Caller<'_, HostState>,
+             _handle: i64,
+             _data_ptr: i32,
+             _data_len: i32|
+             -> i32 { deny_no_crypto(&mut caller) },
+        )
+        .map_err(link_err)?;
+    linker
+        .func_wrap(
+            NS,
+            "host_crypto_sign_finalize",
+            |mut caller: Caller<'_, HostState>,
+             _handle: i64,
+             _algo_ptr: i32,
+             _algo_len: i32,
+             _key_ptr: i32,
+             _key_len: i32,
+             _out_ptr: i32,
+             _out_cap: i32|
+             -> i32 { deny_no_crypto(&mut caller) },
+        )
+        .map_err(link_err)?;
+    linker
+        .func_wrap(
+            NS,
+            "host_crypto_verify_finalize",
+            |mut caller: Caller<'_, HostState>,
+             _handle: i64,
+             _algo_ptr: i32,
+             _algo_len: i32,
+             _key_ptr: i32,
+             _key_len: i32,
+             _sig_ptr: i32,
+             _sig_len: i32|
+             -> i32 { deny_no_crypto(&mut caller) },
+        )
+        .map_err(link_err)?;
+    Ok(())
+}
+
+#[cfg(feature = "node-crypto")]
 fn wrap_crypto_signing_streaming(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
     linker
         .func_wrap(
@@ -3007,6 +3351,61 @@ fn wrap_crypto_signing_streaming(linker: &mut Linker<HostState>) -> Result<(), A
 /// digests; `hmac_open` takes the key at open time (MAC is constructed
 /// once - HMAC doesn't accept a key change mid-stream). Both share the
 /// same handle id space, update, and finalize path.
+#[cfg(not(feature = "node-crypto"))]
+fn wrap_crypto_hash_streaming(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
+    linker
+        .func_wrap(
+            NS,
+            "host_crypto_hash_open",
+            |mut caller: Caller<'_, HostState>, _algo_ptr: i32, _algo_len: i32| -> i64 {
+                let _ = deny_no_crypto(&mut caller);
+                0
+            },
+        )
+        .map_err(link_err)?;
+    linker
+        .func_wrap(
+            NS,
+            "host_crypto_hmac_open",
+            |mut caller: Caller<'_, HostState>,
+             _algo_ptr: i32,
+             _algo_len: i32,
+             _key_ptr: i32,
+             _key_len: i32|
+             -> i64 {
+                let _ = deny_no_crypto(&mut caller);
+                0
+            },
+        )
+        .map_err(link_err)?;
+    linker
+        .func_wrap(
+            NS,
+            "host_crypto_hash_update",
+            |mut caller: Caller<'_, HostState>,
+             _handle: i64,
+             _data_ptr: i32,
+             _data_len: i32|
+             -> i32 { deny_no_crypto(&mut caller) },
+        )
+        .map_err(link_err)?;
+    linker
+        .func_wrap(
+            NS,
+            "host_crypto_hash_digest",
+            |mut caller: Caller<'_, HostState>,
+             _handle: i64,
+             _enc_ptr: i32,
+             _enc_len: i32,
+             _out_ptr: i32,
+             _out_cap: i32|
+             -> i32 { deny_no_crypto(&mut caller) },
+        )
+        .map_err(link_err)?;
+    Ok(())
+}
+
+#[cfg(feature = "node-crypto")]
 fn wrap_crypto_hash_streaming(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
     linker
         .func_wrap(
@@ -3256,6 +3655,39 @@ fn wrap_state(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
 
 // ---- zlib (no manifold gate) ---------------------------------------------
 
+#[cfg(not(feature = "node-zlib"))]
+fn wrap_zlib(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
+    for name in [
+        "host_zlib_deflate_sync",
+        "host_zlib_inflate_sync",
+        "host_zlib_gzip_sync",
+        "host_zlib_gunzip_sync",
+        "host_zlib_zstd_compress_sync",
+        "host_zlib_zstd_decompress_sync",
+        "host_zlib_brotli_compress_sync",
+        "host_zlib_brotli_decompress_sync",
+    ] {
+        linker
+            .func_wrap(
+                NS,
+                name,
+                |mut caller: Caller<'_, HostState>,
+                 _ptr: i32,
+                 _len: i32,
+                 _out_ptr: i32,
+                 _out_cap: i32|
+                 -> i32 {
+                    caller.data_mut().last_error =
+                        "node:zlib requires the `node-zlib` feature".into();
+                    E_OTHER
+                },
+            )
+            .map_err(link_err)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "node-zlib")]
 fn wrap_zlib(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
     for (name, op) in [
         ("host_zlib_deflate_sync", ZlibOp::Deflate),
@@ -3408,6 +3840,7 @@ fn wrap_b64(linker: &mut Linker<HostState>) -> Result<(), AfterburnerError> {
     Ok(())
 }
 
+#[cfg(feature = "node-zlib")]
 #[derive(Clone, Copy)]
 enum ZlibOp {
     Deflate,

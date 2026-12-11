@@ -161,7 +161,21 @@ crossterm = "0.29"
 # prompt rendering (no editor/fuzzy/history extras).
 dialoguer = { version = "0.12", default-features = false }
 
-wasmtime = { version = "49", features = ["cranelift", "cache", "gc"] }
+wasmtime = { version = "49", default-features = false, features = [
+    "runtime",
+    "std",
+    "cranelift",
+    "cache",
+    "pooling-allocator",
+    "gc",
+    "gc-drc",
+    "gc-copying",
+    "gc-null",
+    "parallel-compilation",
+    "threads",
+    "backtrace",
+    "anyhow",
+] }
 anyhow = "1"
 
 # B2 daemon-mode HTTP server plumbing. The listeners run on nuclei; these

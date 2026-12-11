@@ -9,7 +9,9 @@
 //! last-error slot consulted by `afterburner:host` imports.
 
 use afterburner_core::{HostContext, Manifold, SharedStateStore};
+#[cfg(feature = "node-crypto")]
 use afterburner_node_compat::hash_handles::HashHandleStore;
+#[cfg(feature = "node-crypto")]
 use afterburner_node_compat::sign_handles::SignHandleStore;
 use afterburner_wasi_host::p1::WasiP1Ctx;
 use afterburner_wasi_host::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
@@ -95,9 +97,11 @@ pub struct HostState {
     pub host_context: Option<Arc<dyn HostContext>>,
     /// Per-store streaming sign/verify handle store. Lives for the
     /// thrust's duration and is dropped with the `Store`.
+    #[cfg(feature = "node-crypto")]
     pub sign_handles: SignHandleStore,
     /// Per-store streaming createHash / createHmac handle store. Same
     /// lifetime as `sign_handles`.
+    #[cfg(feature = "node-crypto")]
     pub hash_handles: HashHandleStore,
     /// Detailed message for the last failed host call. The plugin reads
     /// this via the `host_last_error` import when a syscall returned a
@@ -278,7 +282,9 @@ impl HostState {
             manifold,
             state_store,
             host_context,
+            #[cfg(feature = "node-crypto")]
             sign_handles: SignHandleStore::new(),
+            #[cfg(feature = "node-crypto")]
             hash_handles: HashHandleStore::new(),
             last_error: String::new(),
             pending_input: Vec::new(),

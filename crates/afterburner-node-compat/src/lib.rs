@@ -21,25 +21,37 @@
 pub mod active_manifold;
 pub mod bundle;
 pub mod child_process_host;
+#[cfg(feature = "crypto")]
 pub mod crypto_host;
+#[cfg(feature = "dns")]
 pub mod dns_host;
+#[cfg(feature = "dns")]
 mod dns_runtime;
 pub mod fs_host;
 pub mod governance;
+#[cfg(feature = "crypto")]
 pub mod hash_handles;
 pub mod host_context_active;
 pub mod http_host;
+#[cfg(feature = "native")]
 pub mod native_install;
 pub mod os_host;
+#[cfg(feature = "crypto")]
 pub mod prime_host;
+#[cfg(feature = "crypto")]
 pub mod sign_handles;
 pub mod state_active;
+#[cfg(feature = "crypto")]
 pub mod subtle_aes;
+#[cfg(feature = "crypto")]
 pub mod subtle_ec;
+#[cfg(feature = "crypto")]
 pub mod subtle_host;
+#[cfg(feature = "crypto")]
 pub mod subtle_rsa;
 pub mod v8_host;
 pub mod v8_serde;
+#[cfg(feature = "zlib")]
 pub mod zlib_host;
 
 /// L3 shadows - pure-Rust substitutes for popular native-addon npm
@@ -48,4 +60,5 @@ pub mod shadows;
 
 pub use bundle::PLENUM_BUNDLE;
 pub use governance::spawn_governed;
+#[cfg(feature = "native")]
 pub use native_install::register_native_builtins;

@@ -63,6 +63,11 @@ jobs:
         run: cargo clippy -p afterburner --all-targets --features release-cli -- -D warnings
       - name: clippy (afb + cloud package crates)
         run: cargo clippy -p afterburner-afb -p afterburner-cloud --all-targets -- -D warnings
+      - name: clippy (slim embedder feature matrix)
+        run: |
+          cargo clippy -p afterburner --no-default-features --features compile,afb-run-slim --lib --tests -- -D warnings
+          cargo clippy -p afterburner --no-default-features --features wasm-slim,node-compat --lib -- -D warnings
+          cargo clippy -p afterburner-wasi --no-default-features --features daemon --lib -- -D warnings
 
   # ---------------------------------------------------------------
   # afterburner-wasi: build-once, shard-many.
@@ -311,6 +316,32 @@ jobs:
           key: pkg-crates
       - name: cargo test (afterburner-afb + afterburner-cloud)
         run: cargo test -p afterburner-afb -p afterburner-cloud --all-targets --no-fail-fast -- --test-threads=1
+
+  # Slim embedder feature matrix: protects `--no-default-features` on
+  # `afterburner-wasi` and `compile,afb-run-slim` on `afterburner`.
+  test-slim:
+    name: test / slim-features
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          target: wasm32-wasip1
+          rustflags: ''
+      - run: sudo apt-get update && sudo apt-get install -y libclang-dev clang
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: slim-features
+      - name: cargo test (afterburner-wasi, --no-default-features)
+        run: >-
+          cargo test -p afterburner-wasi --no-default-features
+          --test sealed_sandbox_security --test abi_parity --test node_compat_host
+          --no-fail-fast -- --test-threads=1
+      - name: cargo test (afterburner, compile + afb-run-slim)
+        run: >-
+          cargo test -p afterburner --no-default-features --features compile,afb-run-slim
+          --lib --no-fail-fast -- --test-threads=1
 
   # ---------------------------------------------------------------
   # CLI architectural matrix.

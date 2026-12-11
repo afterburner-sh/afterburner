@@ -42,15 +42,17 @@
 //! A `BURN_PYTHON_RUNTIME` directory may override the auto-fetched runtime for
 //! development / CI scenarios; no env var is required for normal use.
 
-use afterburner_cloud::afterburner_afb::Afb;
-use afterburner_cloud::afterburner_afb::digest::hex as afb_hex;
-use afterburner_cloud::afterburner_afb::manifest::Manifest;
-use afterburner_cloud::afterburner_afb::pack::Builder;
+use afterburner_afb::Afb;
+use afterburner_afb::digest::hex as afb_hex;
+use afterburner_afb::manifest::Manifest;
+use afterburner_afb::pack::Builder;
 use afterburner_cloud::pkg::LocalPackage;
 use afterburner_wasi::pyodide_runner::{PyRuntime, resolve_runtime};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
+
+use super::{coord_str, print_digest, style};
 
 /// Runtime-target sentinel, the compiled `.afb`'s archive member paths, and
 /// the reader that reconstitutes a `PyRuntime` from them: all live in
@@ -81,15 +83,15 @@ pub fn compile_python_to_wasm(
     out_path: &Path,
     wasm_only: bool,
 ) -> Result<()> {
-    let coord = super::super::registry::coord_str(&local);
+    let coord = coord_str(&local);
 
     // Step 1: build source .afb for canonical source set + manifest.
-    let (source_bytes, _) = crate::cli::style::spin("packing source", || local.build())
-        .context("building source .afb")?;
+    let (source_bytes, _) =
+        style::spin("packing source", || local.build()).context("building source .afb")?;
     let afb = Afb::from_bytes(&source_bytes).context("reparsing source .afb (this is a bug)")?;
 
     // Step 2: resolve the Pyodide runtime (wasm + stdlib).
-    let rt = crate::cli::style::spin("resolving Python runtime", resolve_runtime)
+    let rt = style::spin("resolving Python runtime", resolve_runtime)
         .map_err(|e| anyhow::anyhow!("resolving Python runtime: {e}"))?;
 
     // Read the wasm and stdlib bytes now; they are bundled into the .afb so
@@ -104,7 +106,7 @@ pub fn compile_python_to_wasm(
     let pip_wheels: BTreeMap<String, Vec<u8>> = if pip_section.is_empty() {
         BTreeMap::new()
     } else {
-        crate::cli::style::spin("resolving pip wheels", || resolve_pip_wheels(&pip_section))
+        style::spin("resolving pip wheels", || resolve_pip_wheels(&pip_section))
             .context("resolving [pip] dependencies")?
     };
 
@@ -129,6 +131,7 @@ pub fn compile_python_to_wasm(
 /// pure-Python or Pyodide-ABI are rejected by the client's ABI gate before
 /// download; we surface those errors immediately so the user can fix the dep
 /// or use a different package.
+#[cfg(feature = "compile-registry")]
 fn resolve_pip_wheels(pip_section: &BTreeMap<String, String>) -> Result<BTreeMap<String, Vec<u8>>> {
     use afterburner_cloud::pip_client::PipClient;
 
@@ -149,10 +152,18 @@ fn resolve_pip_wheels(pip_section: &BTreeMap<String, String>) -> Result<BTreeMap
     Ok(out)
 }
 
+#[cfg(not(feature = "compile-registry"))]
+fn resolve_pip_wheels(
+    _pip_section: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    anyhow::bail!("[pip] dependency resolution requires the `compile-registry` (or `bin`) feature")
+}
+
 /// Pack a flat file map back into a minimal stored-zip (wheel) so the pyodide
 /// runner's `mount_wheel` can process it. Each entry uses compression method 0
 /// (stored), which `mount_wheel` supports. The wheel format is a plain zip, so
 /// a minimal EOCD + local headers is all we need.
+#[cfg(any(feature = "compile-registry", test))]
 fn pack_files_as_wheel(files: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut central: Vec<u8> = Vec::new();
@@ -221,6 +232,7 @@ fn pack_files_as_wheel(files: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
 }
 
 /// CRC-32 (IEEE 802.3) needed for stored-zip entries.
+#[cfg(any(feature = "compile-registry", test))]
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc: u32 = !0u32;
     for &b in data {
@@ -277,22 +289,21 @@ fn bundle_python_afb(
         b = b.vendor(key.clone(), wheel_bytes.clone());
     }
 
-    let (bytes, d) =
-        crate::cli::style::spin("packing", || b.build()).context("building Python .afb bundle")?;
+    let (bytes, d) = style::spin("packing", || b.build()).context("building Python .afb bundle")?;
 
     std::fs::write(out_path, &bytes).with_context(|| format!("writing {}", out_path.display()))?;
 
     println!(
         "{} {} {}",
-        crate::cli::style::ok("compiled"),
-        crate::cli::style::accent(coord),
-        crate::cli::style::gold("(emscripten-pyodide bundle)")
+        style::ok("compiled"),
+        style::accent(coord),
+        style::gold("(emscripten-pyodide bundle)")
     );
-    super::super::registry::print_digest(bytes.len() as u64, &afb_hex(&d));
+    print_digest(bytes.len() as u64, &afb_hex(&d));
     println!(
         "  {} {}",
-        crate::cli::style::muted("->"),
-        crate::cli::style::value(&out_path.display().to_string())
+        style::muted("->"),
+        style::value(&out_path.display().to_string())
     );
     Ok(())
 }
