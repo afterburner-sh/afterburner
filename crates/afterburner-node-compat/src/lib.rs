@@ -19,6 +19,7 @@
 //!   user script so globals know which capability profile is active.
 
 pub mod active_manifold;
+mod bounded_handles;
 pub mod bundle;
 pub mod child_process_host;
 #[cfg(feature = "crypto")]

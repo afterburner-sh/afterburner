@@ -13,17 +13,9 @@
 //! and keeping them split makes each type's API obvious at the call
 //! site without a chain of `match` arms.
 
+use crate::bounded_handles::{BoundedHandles, handle_gone};
 use crate::crypto_host::{DigestState, HmacState};
-use afterburner_core::{AfterburnerError, Result};
-use kovan_map::HopscotchMap;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Maximum live streaming hash/HMAC handles per runtime store. When a
-/// long-running daemon creates more than this many handles without finalizing
-/// older ones, the oldest slot in the FIFO ring is evicted in O(1) so
-/// `createHash` / `createHmac` stay bounded in memory without ever bricking.
-const MAX_HASH_HANDLES: usize = 1024;
+use afterburner_core::Result;
 
 /// One handle slot. A handle is either a plain digest (SHA-2 family,
 /// MD5) or a keyed HMAC. `update` and `finalize` dispatch to whichever.
@@ -33,14 +25,12 @@ pub enum HashHandleKind {
     Hmac(HmacState),
 }
 
+/// Live handles are capped (see `bounded_handles`): opening one
+/// past the cap evicts the oldest live handle, so a daemon that abandons
+/// handles stays bounded without ever bricking `createHash` / `createHmac`.
 #[derive(Default)]
 pub struct HashHandleStore {
-    states: HopscotchMap<u64, HashHandleKind>,
-    next_id: AtomicU64,
-    /// Fixed-size FIFO ring tracking the most recent `MAX_HASH_HANDLES`
-    /// allocated ids. Lazily allocated on first `open_*` so thrusts that
-    /// never open streaming hashes pay zero heap allocation.
-    ring: OnceLock<Box<[AtomicU64]>>,
+    handles: BoundedHandles<HashHandleKind>,
 }
 
 impl HashHandleStore {
@@ -48,44 +38,30 @@ impl HashHandleStore {
         Self::default()
     }
 
-    fn insert_bounded(&self, kind: HashHandleKind) -> u64 {
-        let id = self.alloc_id();
-        let ring = self
-            .ring
-            .get_or_init(|| (0..MAX_HASH_HANDLES).map(|_| AtomicU64::new(0)).collect());
-        let slot = ((id - 1) as usize) % MAX_HASH_HANDLES;
-        let evicted = ring[slot].swap(id, Ordering::AcqRel);
-        if evicted != 0 {
-            let _ = self.states.remove(&evicted);
-        }
-        self.states.insert(id, kind);
-        id
-    }
-
     /// Open a plain-digest handle. `algorithm` is a hash name
     /// (`sha256`, `sha384`, `sha512`, `md5`).
     pub fn open_digest(&self, algorithm: &str) -> Result<u64> {
         let state = DigestState::new(algorithm)?;
-        Ok(self.insert_bounded(HashHandleKind::Digest(state)))
+        Ok(self.handles.insert(HashHandleKind::Digest(state)))
     }
 
     /// Open a keyed HMAC handle. `algorithm` is a hash name; `key` is
     /// the HMAC key bytes.
     pub fn open_hmac(&self, algorithm: &str, key: &[u8]) -> Result<u64> {
         let state = HmacState::new(algorithm, key)?;
-        Ok(self.insert_bounded(HashHandleKind::Hmac(state)))
+        Ok(self.handles.insert(HashHandleKind::Hmac(state)))
     }
 
     pub fn update(&self, handle: u64, data: &[u8]) -> Result<()> {
         let mut kind = self
-            .states
-            .get(&handle)
-            .ok_or_else(|| AfterburnerError::Host(format!("hash handle {handle} not found")))?;
+            .handles
+            .get(handle)
+            .ok_or_else(|| handle_gone("hash", handle))?;
         match &mut kind {
             HashHandleKind::Digest(d) => d.update(data),
             HashHandleKind::Hmac(h) => h.update(data),
         }
-        self.states.insert(handle, kind);
+        self.handles.replace(handle, kind);
         Ok(())
     }
 
@@ -94,17 +70,13 @@ impl HashHandleStore {
     /// base64) is the caller's job, same as the `hash()` one-shot.
     pub fn finalize(&self, handle: u64) -> Result<Vec<u8>> {
         let kind = self
-            .states
-            .remove(&handle)
-            .ok_or_else(|| AfterburnerError::Host(format!("hash handle {handle} not found")))?;
+            .handles
+            .remove(handle)
+            .ok_or_else(|| handle_gone("hash", handle))?;
         Ok(match kind {
             HashHandleKind::Digest(d) => d.finalize_bytes(),
             HashHandleKind::Hmac(h) => h.finalize_bytes(),
         })
-    }
-
-    fn alloc_id(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::Relaxed) + 1
     }
 }
 
@@ -112,27 +84,38 @@ impl HashHandleStore {
 mod tests {
     use super::*;
 
+    use crate::bounded_handles::MAX_STREAMING_HANDLES;
+
     #[test]
     fn abandoned_handles_evict_oldest_without_bricking_create_hash() {
         let store = HashHandleStore::new();
-        let mut first_batch = Vec::new();
-        for _ in 0..(MAX_HASH_HANDLES + 64) {
-            let id = store
-                .open_digest("sha256")
-                .expect("open_digest must succeed");
-            first_batch.push(id);
+        let ids: Vec<u64> = (0..MAX_STREAMING_HANDLES + 64)
+            .map(|_| store.open_digest("sha256").expect("open_digest"))
+            .collect();
+        for &evicted_id in &ids[..64] {
+            assert!(store.finalize(evicted_id).is_err());
         }
-        // The oldest 64 abandoned handles were evicted to keep the table bounded.
-        for &evicted_id in &first_batch[..64] {
-            assert!(
-                store.finalize(evicted_id).is_err(),
-                "expected handle {evicted_id} to have been evicted"
-            );
-        }
-        // Newer handles remain valid and compute accurate digests.
-        let latest = *first_batch.last().unwrap();
+        let latest = *ids.last().unwrap();
         store.update(latest, b"hello").expect("update latest");
-        let digest = store.finalize(latest).expect("finalize latest");
-        assert_eq!(digest.len(), 32);
+        assert_eq!(store.finalize(latest).expect("finalize latest").len(), 32);
+    }
+
+    #[test]
+    fn long_lived_handle_survives_two_thousand_others() {
+        let store = HashHandleStore::new();
+        let keeper = store.open_digest("sha256").expect("open keeper");
+        for _ in 0..2000 {
+            let id = store.open_digest("sha256").expect("open");
+            store.finalize(id).expect("finalize");
+        }
+        store.update(keeper, b"hello").expect("keeper still open");
+        assert_eq!(store.finalize(keeper).expect("finalize keeper").len(), 32);
+    }
+
+    #[test]
+    fn a_gone_handle_says_so_and_names_the_cap() {
+        let msg = HashHandleStore::new().finalize(7).unwrap_err().to_string();
+        assert!(msg.contains("hash handle 7 is not open"), "{msg}");
+        assert!(msg.contains("1024"), "{msg}");
     }
 }
