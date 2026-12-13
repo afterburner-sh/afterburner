@@ -33,7 +33,8 @@ All notable changes to afterburner are documented here. This project adheres to
 - SQLite shadow query limits now report the specific limit hit (VM step limit, result row
   limit, result byte limit, or timeout); `crypto.createSign` / `createVerify` surface
   `EACCES` permission errors when `Manifold::crypto` is false; streaming hash/sign handle
-  tables evict the oldest handle on cap instead of permanently rejecting new handles.
+  tables evict the oldest live handle only when 1024 are open, instead of permanently rejecting
+  new handles or destroying a long-lived handle after 1023 others.
 
 ## [0.3.3] - 2026-11-17
 
