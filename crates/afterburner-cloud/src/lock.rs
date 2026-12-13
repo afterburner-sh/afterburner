@@ -4,8 +4,11 @@
 // Change Date: 10 years after this version's release. Change License: Apache-2.0.
 
 //! `burn.lock` - the resolved, pinned dependency set for reproducible installs.
-//! A locked install skips resolution entirely and just fetches + verifies the
-//! recorded digests, so it is both faster and deterministic.
+//! A locked install of afb packages skips resolution entirely and just fetches
+//! and verifies the recorded digests. npm and gem pins still read registry
+//! metadata for the download location and dependency list, but only pinned
+//! versions are installed and each download is verified against the recorded
+//! integrity.
 //!
 //! ## Format versions
 //!
@@ -45,6 +48,18 @@ pub struct Lockfile {
     /// Resolved gem (RubyGems) packages (new in v2).
     #[serde(default, rename = "gem", skip_serializing_if = "Vec::is_empty")]
     pub gem: Vec<LockedGemPackage>,
+}
+
+fn pins_of<'a>(
+    rows: impl Iterator<Item = (&'a String, &'a String, &'a str)>,
+) -> crate::ecosystem::Pins {
+    let mut pins = crate::ecosystem::Pins::new();
+    for (name, version, integrity) in rows {
+        pins.entry(name.clone())
+            .or_default()
+            .insert(version.clone(), integrity.to_string());
+    }
+    pins
 }
 
 /// One pinned afb-registry package in the lock.
@@ -99,6 +114,24 @@ pub struct LockedGemPackage {
 }
 
 impl Lockfile {
+    /// The `[[npm]]` pins as name -> version -> integrity, as recorded.
+    pub fn npm_pins(&self) -> crate::ecosystem::Pins {
+        pins_of(
+            self.npm
+                .iter()
+                .map(|p| (&p.name, &p.version, p.integrity.as_str())),
+        )
+    }
+
+    /// The `[[gem]]` pins as name -> version -> integrity. A leading `sha256:`
+    /// is stripped because `GemClient` verifies bare hex.
+    pub fn gem_pins(&self) -> crate::ecosystem::Pins {
+        pins_of(self.gem.iter().map(|p| {
+            let hex = p.integrity.strip_prefix("sha256:").unwrap_or(&p.integrity);
+            (&p.name, &p.version, hex)
+        }))
+    }
+
     /// Build a lockfile from a [`Resolution`].
     pub fn from_resolution(r: &Resolution) -> Self {
         let packages = r
@@ -229,6 +262,31 @@ mod tests {
     use crate::resolve::{Resolution, SelectedPkg};
     use semver::Version;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn npm_and_gem_pins_group_versions_by_name_and_strip_the_gem_prefix() {
+        let lock = Lockfile {
+            version: 2,
+            packages: vec![],
+            npm: ["1.0.0", "2.0.0"]
+                .map(|v| LockedNpmPackage {
+                    name: "x".into(),
+                    version: v.into(),
+                    integrity: format!("sha512-{v}"),
+                })
+                .to_vec(),
+            pip: vec![],
+            gem: vec![LockedGemPackage {
+                name: "g".into(),
+                version: "1.0.0".into(),
+                integrity: "sha256:abc".into(),
+            }],
+        };
+        let npm = lock.npm_pins();
+        assert_eq!(npm["x"]["1.0.0"], "sha512-1.0.0");
+        assert_eq!(npm["x"]["2.0.0"], "sha512-2.0.0");
+        assert_eq!(lock.gem_pins()["g"]["1.0.0"], "abc");
+    }
 
     #[test]
     fn round_trips_through_toml() {

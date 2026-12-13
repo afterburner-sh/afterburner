@@ -510,7 +510,8 @@ pub fn yank(pkg: &str, undo: bool, registry: Option<&str>, token: Option<&str>) 
 ///
 /// With `pkg`, installs that package plus its transitive dependencies. With no
 /// `pkg`, installs the current directory's `afb.toml` dependencies and writes a
-/// `burn.lock`. `--locked` reuses an existing `burn.lock` without re-resolving.
+/// `burn.lock`. `--locked` installs exactly the versions `burn.lock` pins and
+/// fails when the lock does not match the manifest.
 pub fn install(
     pkg: Option<&str>,
     registry: Option<&str>,
@@ -525,34 +526,16 @@ pub fn install(
     let mut plan = build_install_plan(pkg, &client, locked)?;
     let items = plan.lockfile.install_items();
     if items.is_empty() {
-        if plan.npm.is_empty() && plan.gem.is_empty() {
+        if plan.npm.is_empty()
+            && plan.gem.is_empty()
+            && plan.lockfile.npm.is_empty()
+            && plan.lockfile.gem.is_empty()
+        {
             println!("{}", style::muted("nothing to install"));
             return Ok(());
         }
         // No afb deps, but there may be npm and/or gem deps to install.
-        let npm_res = install_npm_deps(
-            &plan.npm,
-            plan.write_lock_to.as_deref(),
-            npm_registry_cfg.as_deref(),
-        )?;
-        let gem_res = install_gem_deps(&plan.gem, None)?;
-        // Write npm and gem pins into the lockfile even when there are no afb deps.
-        if let Some(lock_dir) = plan
-            .write_lock_to
-            .as_ref()
-            .filter(|_| !npm_res.packages.is_empty() || !gem_res.packages.is_empty())
-        {
-            if !npm_res.packages.is_empty() {
-                plan.lockfile.npm = Lockfile::npm_pins_from_resolution(&npm_res);
-            }
-            if !gem_res.packages.is_empty() {
-                plan.lockfile.gem = Lockfile::gem_pins_from_resolution(&gem_res);
-            }
-            let path = lock_dir.join(LOCKFILE_NAME);
-            std::fs::write(&path, plan.lockfile.to_toml()?)
-                .with_context(|| format!("writing {}", path.display()))?;
-        }
-        return Ok(());
+        return install_ecosystem_deps(&mut plan, npm_registry_cfg.as_deref());
     }
 
     let jobs = jobs.unwrap_or_else(default_jobs).clamp(1, items.len());
@@ -584,7 +567,7 @@ pub fn install(
     // `burn install ns/pkg` links into the cwd npm-style, so a standalone
     // script's `require('ns/pkg')` works immediately.
     let link_dir = plan
-        .write_lock_to
+        .package_dir
         .clone()
         .unwrap_or_else(|| std::path::PathBuf::from("."));
     link_afb_deps(&items, &link_dir)?;
@@ -594,36 +577,39 @@ pub fn install(
     // G8: for the registry-arg arm (`burn install ns/pkg`), plan.npm is empty
     // at plan-build time (packages not yet cached); re-read from the now-cached
     // afb manifests so the transitive npm deps are not silently dropped.
-    if plan.npm.is_empty() && plan.write_lock_to.is_none() {
+    if plan.npm.is_empty() && plan.package_dir.is_none() {
         plan.npm = npm_deps_from_cached_items(&items);
     }
 
-    // npm dependencies (the `[npm]` section) - resolved + extracted +
-    // cached by the NATIVE installer (no `npm` binary, no process spawn),
-    // then linked into ./node_modules so `burn run` / `burn test` resolve
-    // them exactly like Node would.
+    install_ecosystem_deps(&mut plan, npm_registry_cfg.as_deref())
+}
+
+/// Install the plan's `[npm]` and `[gem]` dependencies natively (no `npm` or
+/// `gem` binary, no process spawn) and, for a manifest install that is not
+/// locked, record their pins in `burn.lock`.
+fn install_ecosystem_deps(plan: &mut InstallPlan, npm_registry: Option<&str>) -> Result<()> {
+    let npm_pins = plan.locked.then(|| plan.lockfile.npm_pins());
+    let gem_pins = plan.locked.then(|| plan.lockfile.gem_pins());
     let npm_res = install_npm_deps(
         &plan.npm,
-        plan.write_lock_to.as_deref(),
-        npm_registry_cfg.as_deref(),
+        plan.package_dir.as_deref(),
+        npm_registry,
+        npm_pins.as_ref(),
     )?;
+    let gem_res = install_gem_deps(&plan.gem, None, gem_pins.as_ref())?;
 
-    // gem dependencies (the `[gem]` section) - resolved + extracted +
-    // cached by the NATIVE gem installer (no `gem` binary, no process spawn).
-    let gem_res = install_gem_deps(&plan.gem, None)?;
-
-    // Record npm and gem pins in the lockfile so the next install can be locked.
-    if let Some(dir) = &plan.write_lock_to {
-        if !npm_res.packages.is_empty() {
-            plan.lockfile.npm = Lockfile::npm_pins_from_resolution(&npm_res);
-        }
-        if !gem_res.packages.is_empty() {
-            plan.lockfile.gem = Lockfile::gem_pins_from_resolution(&gem_res);
-        }
-        let path = dir.join(LOCKFILE_NAME);
-        std::fs::write(&path, plan.lockfile.to_toml()?)
-            .with_context(|| format!("writing {}", path.display()))?;
+    let Some(dir) = plan.package_dir.as_ref().filter(|_| !plan.locked) else {
+        return Ok(());
+    };
+    if !npm_res.packages.is_empty() {
+        plan.lockfile.npm = Lockfile::npm_pins_from_resolution(&npm_res);
     }
+    if !gem_res.packages.is_empty() {
+        plan.lockfile.gem = Lockfile::gem_pins_from_resolution(&gem_res);
+    }
+    let path = dir.join(LOCKFILE_NAME);
+    std::fs::write(&path, plan.lockfile.to_toml()?)
+        .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
@@ -636,14 +622,18 @@ pub fn install(
 ///
 /// `npm_registry` is the config-file override (G9); falls back to
 /// `BURN_NPM_REGISTRY` env and then the compiled-in default.
+/// With `pins = Some(..)` (a locked install) only the pinned versions are
+/// installed, each verified against the lock's integrity, and a pin the
+/// manifest no longer needs is an error.
 /// Returns the resolved packages for lockfile recording (G1).
 fn install_npm_deps(
     npm: &std::collections::BTreeMap<String, String>,
     link_into: Option<&std::path::Path>,
     npm_registry: Option<&str>,
+    pins: Option<&afterburner_cloud::ecosystem::Pins>,
 ) -> Result<afterburner_cloud::ecosystem::EcosystemResolution> {
     use afterburner_cloud::ecosystem::EcosystemResolution;
-    if npm.is_empty() {
+    if npm.is_empty() && pins.is_none_or(|p| p.is_empty()) {
         return Ok(EcosystemResolution::default());
     }
     // G9: config override > env var > compiled-in default.
@@ -656,7 +646,10 @@ fn install_npm_deps(
         })
         .unwrap_or_else(|| afterburner_cloud::npm::DEFAULT_NPM_REGISTRY.to_string());
     let client = afterburner_cloud::npm::NpmClient::new(base);
-    let res = style::spin("resolving npm", || client.resolve_all(npm))?;
+    let res = style::spin("resolving npm", || match pins {
+        Some(pins) => client.resolve_locked(npm, pins),
+        None => client.resolve_all(npm),
+    })?;
     let n = res.packages.len();
     for pkg in &res.packages {
         afterburner_cloud::npm::store_npm(pkg)?;
@@ -690,16 +683,18 @@ fn install_npm_deps(
 /// Resolve + cache the `[gem]` dependencies natively. Each gem is integrity-
 /// checked (SHA-256), native-extension-rejected, and stored in the
 /// content-addressed gem cache (`~/.cache/burn/gem`). Returns the resolved
-/// packages for lockfile recording.
+/// packages for lockfile recording. `pins` has the same meaning as for
+/// [`install_npm_deps`].
 ///
 /// Registry selection: `gem_registry` arg > `BURN_GEM_REGISTRY` env >
 /// compiled-in default (`DEFAULT_GEM_REGISTRY`).
 fn install_gem_deps(
     gem: &std::collections::BTreeMap<String, String>,
     gem_registry: Option<&str>,
+    pins: Option<&afterburner_cloud::ecosystem::Pins>,
 ) -> Result<afterburner_cloud::ecosystem::EcosystemResolution> {
     use afterburner_cloud::ecosystem::EcosystemResolution;
-    if gem.is_empty() {
+    if gem.is_empty() && pins.is_none_or(|p| p.is_empty()) {
         return Ok(EcosystemResolution::default());
     }
     let base = gem_registry
@@ -711,7 +706,10 @@ fn install_gem_deps(
         })
         .unwrap_or_else(|| DEFAULT_GEM_REGISTRY.to_string());
     let client = GemClient::new(base);
-    let res = style::spin("resolving gems", || client.resolve_all(gem))?;
+    let res = style::spin("resolving gems", || match pins {
+        Some(pins) => client.resolve_locked(gem, pins),
+        None => client.resolve_all(gem),
+    })?;
     let n = res.packages.len();
     for pkg in &res.packages {
         afterburner_cloud::gem_client::store_gem(pkg)?;
@@ -775,15 +773,19 @@ pub fn ensure_npm_linked(dir: &std::path::Path) -> Result<()> {
     if !local.manifest.npm.is_empty() {
         // npm_registry: no config resolution here (self-heal path); env var
         // and default handle registry selection.
-        install_npm_deps(&local.manifest.npm, Some(dir), None)?;
+        install_npm_deps(&local.manifest.npm, Some(dir), None, None)?;
     }
     Ok(())
 }
 
 struct InstallPlan {
     lockfile: Lockfile,
-    /// `Some(dir)` writes `burn.lock` there after a successful install.
-    write_lock_to: Option<PathBuf>,
+    /// `Some(dir)` for a manifest install: `node_modules` is linked there and
+    /// `burn.lock` lives there.
+    package_dir: Option<PathBuf>,
+    /// The lock file is the input: npm and gem versions come from its pins and
+    /// it is not rewritten.
+    locked: bool,
     /// `[npm]` dependencies (name → semver range) to install natively.
     npm: std::collections::BTreeMap<String, String>,
     /// `[gem]` dependencies (name → RubyGems requirement) to install natively.
@@ -812,7 +814,8 @@ fn build_install_plan(
             let npm = npm_deps_from_resolution(&res);
             Ok(InstallPlan {
                 lockfile: Lockfile::from_resolution(&res),
-                write_lock_to: None,
+                package_dir: None,
+                locked: false,
                 npm,
                 gem: std::collections::BTreeMap::new(),
             })
@@ -826,26 +829,18 @@ fn build_install_plan(
                         "--locked needs an existing {LOCKFILE_NAME}; run `burn install` first"
                     )
                 })?;
-                // `--locked`: npm + gem sets from the manifest.
-                let (npm, gem) = pkg::LocalPackage::load(&dir)
-                    .ok()
-                    .map(|l| {
-                        let npm = afterburner_cloud::native_manifest::load_npm_deps(
-                            &dir,
-                            &l.manifest.npm,
-                        )
-                        .ok()
-                        .map(|r| r.deps)
-                        .unwrap_or_default();
-                        let gem = l.manifest.gem.clone();
-                        (npm, gem)
-                    })
-                    .unwrap_or_default();
+                // `--locked`: the manifest still names the roots; the lock pins the versions.
+                let local = pkg::LocalPackage::load(&dir)?;
+                let npm =
+                    afterburner_cloud::native_manifest::load_npm_deps(&dir, &local.manifest.npm)
+                        .with_context(|| "resolving [npm] dependencies")?
+                        .deps;
                 return Ok(InstallPlan {
                     lockfile: Lockfile::parse(&text)?,
-                    write_lock_to: None,
+                    package_dir: Some(dir),
+                    locked: true,
                     npm,
-                    gem,
+                    gem: local.manifest.gem.clone(),
                 });
             }
             let local = pkg::LocalPackage::load(&dir)?;
@@ -858,7 +853,8 @@ fn build_install_plan(
             let res = style::spin("resolving", || resolve(&roots, &source, &runtime))?;
             Ok(InstallPlan {
                 lockfile: Lockfile::from_resolution(&res),
-                write_lock_to: Some(dir),
+                package_dir: Some(dir),
+                locked: false,
                 npm: npm_deps.deps,
                 gem: gem_deps,
             })

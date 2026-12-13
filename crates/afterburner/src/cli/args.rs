@@ -407,7 +407,7 @@ pub enum Cmd {
         /// Concurrent download workers (default: CPU count, capped at 8).
         #[arg(long, value_name = "N")]
         jobs: Option<usize>,
-        /// Reuse the existing burn.lock without re-resolving.
+        /// Install exactly the versions burn.lock pins; fail when it does not match the manifest.
         #[arg(long)]
         locked: bool,
     },

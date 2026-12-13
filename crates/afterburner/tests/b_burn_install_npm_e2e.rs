@@ -196,3 +196,175 @@ fn burn_install_rejects_npm_native_addon() {
         "error must name native rejection: {msg}"
     );
 }
+
+fn init_app(root: &std::path::Path) -> std::path::PathBuf {
+    let dir = root.join("app");
+    let init = Command::new(BURN)
+        .env("BURN_QUIET", "1")
+        .args([
+            "init",
+            dir.to_str().unwrap(),
+            "--name",
+            "app",
+            "--namespace",
+            "nyquist",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "init: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    dir
+}
+
+fn set_npm_range(dir: &std::path::Path, range: &str) {
+    let afb_toml = dir.join("afb.toml");
+    let t = std::fs::read_to_string(&afb_toml).unwrap();
+    let base = t.split("\n[npm]").next().unwrap();
+    std::fs::write(&afb_toml, format!("{base}\n[npm]\nleftpad = \"{range}\"\n")).unwrap();
+}
+
+fn burn_install(
+    dir: &std::path::Path,
+    registry: &MockServer,
+    cache: &std::path::Path,
+    extra: &[&str],
+) -> std::process::Output {
+    Command::new(BURN)
+        .env("BURN_QUIET", "1")
+        .env("BURN_NPM_REGISTRY", registry.base_url())
+        .env("XDG_CACHE_HOME", cache)
+        .current_dir(dir)
+        .arg("install")
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+fn leftpad_tarball(version: &str, body: &str) -> (Vec<u8>, String) {
+    make_tarball(&[
+        (
+            "package.json",
+            format!(r#"{{"name":"leftpad","version":"{version}","main":"index.js"}}"#).as_bytes(),
+        ),
+        ("index.js", body.as_bytes()),
+    ])
+}
+
+/// A mock registry serving `leftpad` at each `(version, tarball, shasum)`.
+fn leftpad_registry(releases: &[(&str, Vec<u8>, String)]) -> MockServer {
+    let server = MockServer::start();
+    let versions: serde_json::Map<String, serde_json::Value> = releases
+        .iter()
+        .map(|(v, _, sha)| {
+            let url = server.url(format!("/leftpad/-/leftpad-{v}.tgz"));
+            (
+                (*v).to_string(),
+                serde_json::json!({
+                    "name": "leftpad", "version": v,
+                    "dist": { "tarball": url, "shasum": sha }
+                }),
+            )
+        })
+        .collect();
+    server.mock(|when, then| {
+        when.method(GET).path("/leftpad");
+        then.status(200)
+            .json_body(serde_json::json!({ "name": "leftpad", "versions": versions }));
+    });
+    for (v, tar, _) in releases {
+        server.mock(|when, then| {
+            when.method(GET).path(format!("/leftpad/-/leftpad-{v}.tgz"));
+            then.status(200).body(tar.clone());
+        });
+    }
+    server
+}
+
+fn stderr_of(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn burn_install_locked_installs_the_pinned_npm_version() {
+    let (tar_a, sha_a) = leftpad_tarball("1.3.0", "module.exports = 'a';");
+    let (tar_b, sha_b) = leftpad_tarball("1.3.1", "module.exports = 'b';");
+    let reg_a = leftpad_registry(&[("1.3.0", tar_a.clone(), sha_a.clone())]);
+    let reg_b = leftpad_registry(&[("1.3.0", tar_a, sha_a), ("1.3.1", tar_b, sha_b)]);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = init_app(tmp.path());
+    set_npm_range(&dir, "^1.0.0");
+    let first = burn_install(&dir, &reg_a, &tmp.path().join("cache-a"), &[]);
+    assert!(first.status.success(), "install: {}", stderr_of(&first));
+    let lock = std::fs::read(dir.join("burn.lock")).unwrap();
+
+    // Control: without --locked the same registry state resolves 1.3.1.
+    let control_cache = tmp.path().join("cache-control");
+    let control = burn_install(&dir, &reg_b, &control_cache, &[]);
+    assert!(control.status.success(), "control: {}", stderr_of(&control));
+    assert!(control_cache.join("burn/npm/leftpad@1.3.1").exists());
+    std::fs::write(dir.join("burn.lock"), &lock).unwrap();
+    std::fs::remove_dir_all(dir.join("node_modules")).unwrap();
+
+    let cache = tmp.path().join("cache-locked");
+    let out = burn_install(&dir, &reg_b, &cache, &["--locked"]);
+    assert!(out.status.success(), "locked: {}", stderr_of(&out));
+
+    let pkg_json = std::fs::read_to_string(dir.join("node_modules/leftpad/package.json")).unwrap();
+    assert!(pkg_json.contains(r#""version":"1.3.0""#), "{pkg_json}");
+    assert!(cache.join("burn/npm/leftpad@1.3.0").exists());
+    assert!(!cache.join("burn/npm/leftpad@1.3.1").exists());
+    assert_eq!(std::fs::read(dir.join("burn.lock")).unwrap(), lock);
+}
+
+#[test]
+fn burn_install_locked_rejects_a_download_that_differs_from_the_lock() {
+    let (tar_a, sha_a) = leftpad_tarball("1.3.0", "module.exports = 'a';");
+    let (tar_b, sha_b) = leftpad_tarball("1.3.0", "module.exports = 'tampered';");
+    let reg_a = leftpad_registry(&[("1.3.0", tar_a, sha_a)]);
+    let reg_b = leftpad_registry(&[("1.3.0", tar_b, sha_b)]);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = init_app(tmp.path());
+    set_npm_range(&dir, "^1.0.0");
+    let first = burn_install(&dir, &reg_a, &tmp.path().join("cache-a"), &[]);
+    assert!(first.status.success(), "install: {}", stderr_of(&first));
+    std::fs::remove_dir_all(dir.join("node_modules")).unwrap();
+
+    let out = burn_install(&dir, &reg_b, &tmp.path().join("cache-b"), &["--locked"]);
+    assert!(!out.status.success(), "locked install must reject the swap");
+    assert!(
+        stderr_of(&out).contains("integrity check failed"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(!dir.join("node_modules/leftpad").exists());
+}
+
+#[test]
+fn burn_install_locked_rejects_a_lock_that_no_longer_matches_the_manifest() {
+    let (tar_a, sha_a) = leftpad_tarball("1.3.0", "module.exports = 'a';");
+    let (tar_2, sha_2) = leftpad_tarball("2.0.0", "module.exports = 'two';");
+    let reg_a = leftpad_registry(&[("1.3.0", tar_a.clone(), sha_a.clone())]);
+    let reg_b = leftpad_registry(&[("1.3.0", tar_a, sha_a), ("2.0.0", tar_2, sha_2)]);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = init_app(tmp.path());
+    set_npm_range(&dir, "^1.0.0");
+    let first = burn_install(&dir, &reg_a, &tmp.path().join("cache-a"), &[]);
+    assert!(first.status.success(), "install: {}", stderr_of(&first));
+    let lock = std::fs::read(dir.join("burn.lock")).unwrap();
+
+    set_npm_range(&dir, "^2.0.0");
+    let out = burn_install(&dir, &reg_b, &tmp.path().join("cache-b"), &["--locked"]);
+    assert!(!out.status.success(), "stale lock must fail");
+    assert!(
+        stderr_of(&out).contains("pins no version"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_eq!(std::fs::read(dir.join("burn.lock")).unwrap(), lock);
+}

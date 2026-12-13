@@ -331,3 +331,91 @@ fn gem_install_pure_gem_live() {
     assert!(lock.contains("[[gem]]"), "burn.lock must have [[gem]]");
     assert!(lock.contains("color"), "burn.lock must pin color");
 }
+
+#[test]
+fn burn_install_locked_installs_the_pinned_gem_version() {
+    let (gem_old, sha_old) = make_gem(&[("lib/color.rb", b"module Color; VERSION = '1.8.0'; end")]);
+    let (gem_new, sha_new) = make_gem(&[("lib/color.rb", b"module Color; VERSION = '1.9.0'; end")]);
+    let serve = |releases: &[(&str, &Vec<u8>, &String)]| {
+        let server = MockServer::start();
+        let listing: Vec<_> = releases
+            .iter()
+            .map(|(v, _, sha)| {
+                serde_json::json!({
+                    "number": v, "platform": "ruby", "sha": sha,
+                    "dependencies": { "runtime": [], "development": [] }
+                })
+            })
+            .collect();
+        server.mock(|when, then| {
+            when.method(GET).path("/api/v1/versions/color.json");
+            then.status(200)
+                .json_body(serde_json::Value::Array(listing.clone()));
+        });
+        for (v, bytes, _) in releases {
+            server.mock(|when, then| {
+                when.method(GET).path(format!("/gems/color-{v}.gem"));
+                then.status(200).body((*bytes).clone());
+            });
+        }
+        server
+    };
+    let reg_a = serve(&[("1.8.0", &gem_old, &sha_old)]);
+    let reg_b = serve(&[("1.8.0", &gem_old, &sha_old), ("1.9.0", &gem_new, &sha_new)]);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("rubyapp");
+    let init = Command::new(BURN)
+        .env("BURN_QUIET", "1")
+        .args([
+            "init",
+            dir.to_str().unwrap(),
+            "--name",
+            "rubyapp",
+            "--namespace",
+            "acme",
+            "--lang",
+            "ruby",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "init: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let afb_toml = dir.join("afb.toml");
+    let mut t = std::fs::read_to_string(&afb_toml).unwrap();
+    t.push_str("\n[gem]\ncolor = \">= 1.8.0\"\n");
+    std::fs::write(&afb_toml, t).unwrap();
+
+    let run = |registry: &MockServer, cache: &std::path::Path, extra: &[&str]| {
+        Command::new(BURN)
+            .env("BURN_QUIET", "1")
+            .env("BURN_GEM_REGISTRY", registry.base_url())
+            .env("XDG_CACHE_HOME", cache)
+            .current_dir(&dir)
+            .arg("install")
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let first = run(&reg_a, &tmp.path().join("cache-a"), &[]);
+    assert!(
+        first.status.success(),
+        "install: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let lock = std::fs::read(dir.join("burn.lock")).unwrap();
+
+    let cache = tmp.path().join("cache-locked");
+    let out = run(&reg_b, &cache, &["--locked"]);
+    assert!(
+        out.status.success(),
+        "locked: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(cache.join("burn/gem/color@1.8.0/.burn-complete").exists());
+    assert!(!cache.join("burn/gem/color@1.9.0").exists());
+    assert_eq!(std::fs::read(dir.join("burn.lock")).unwrap(), lock);
+}
