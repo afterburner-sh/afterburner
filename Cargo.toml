@@ -89,7 +89,7 @@ afterburner-mock-http = { path = "crates/afterburner-mock-http" }
 
 # The runtime of every async path: thread-per-core, io_uring with an epoll
 # fallback. The afterburner workspace has no other async runtime.
-nuclei = { version = "0.5.8", default-features = false, features = ["iouring", "epoll", "attributes"] }
+nuclei = { version = "0.5.10", default-features = false, features = ["iouring", "epoll", "attributes"] }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 async-trait = "0.1"
 

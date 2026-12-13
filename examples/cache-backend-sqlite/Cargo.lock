@@ -2034,9 +2034,9 @@ dependencies = [
 
 [[package]]
 name = "nuclei"
-version = "0.5.8"
+version = "0.5.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55df2667ae7e12e5800494e832a05940918188f6300ed6daf85a0e1b7cc8a277"
+checksum = "a50d138ad6ba4172035e7346b94a7a0e63d93f61e4332d7c5bd59e583fd05a61"
 dependencies = [
  "futures-core",
  "futures-io",
@@ -2051,9 +2051,9 @@ dependencies = [
 
 [[package]]
 name = "nuclei-macros"
-version = "0.5.8"
+version = "0.5.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "353664366021a4b970ac3ef587f9adbe9f9a89c29b065a1f994f81ee7b9faef7"
+checksum = "ebc40a00526e2f63cb0d75a73514d1c2490a5476edb6a279f0d59c1470211311"
 
 [[package]]
 name = "num-bigint-dig"
