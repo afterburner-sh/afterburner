@@ -30,6 +30,7 @@ use crate::chamber::{self, drain_stdout, format_trap_with_stderr};
 use crate::host::{HostState, InputFormat};
 use crate::host_imports;
 use crate::nozzle::parse_output;
+use crate::pool_reset::{FullResetReason, PoolReset};
 use afterburner_core::governance::{ThreadGovernance, spawn_governed};
 use afterburner_core::ledger::{LedgerClass, MemoryLedger};
 use afterburner_core::log::Level;
@@ -74,7 +75,8 @@ const PLUGIN_BYTES: &[u8] = include_bytes!("../plugin/afterburner_plugin.wasm");
 // Memory budget: pre-reserves `MAX_LINEAR_MEMORY_BYTES * POOL_TOTAL_MEMORIES`
 // of *virtual* address space (~32 GiB at the defaults). Resident memory
 // only grows on first touch via CoW; idle slots reclaim back to
-// `LINEAR_MEMORY_KEEP_RESIDENT` of RSS.
+// the pool's keep-resident size of RSS (see `pool_reset`: 1 MiB, or up to
+// 8 MiB of dirtied pages when the dirty-page reset passes its self-test).
 
 /// Per-instance linear-memory ceiling enforced by the pool. Each thrust's
 /// `FuelGauge::memory_bytes` (via `ResourceLimiter`) is the per-call
@@ -126,15 +128,7 @@ fn max_linear_memory_bytes() -> usize {
 /// known, fixed concurrency ceiling (a bounded worker pool, for
 /// instance) should size this to that ceiling via
 /// `WasmConfig::pool_total_instances` instead of the generic default.
-const POOL_TOTAL_MEMORIES: u32 = 128;
-
-/// Resident bytes kept warm per freed pool slot - CoW reset back to this
-/// after a Store drops, so re-instantiation skips the page-zeroing cost
-/// for the first 1 MiB. Plan §9.
-const LINEAR_MEMORY_KEEP_RESIDENT: usize = 1024 * 1024;
-
-/// Resident bytes kept warm per freed table slot.
-const TABLE_KEEP_RESIDENT: usize = 1024 * 1024;
+pub(crate) const POOL_TOTAL_MEMORIES: u32 = 128;
 
 /// Table element ceiling - the Javy plugin uses a single funcref table.
 /// 65 536 is the Wasm spec maximum and matches what the plugin requests.
@@ -315,8 +309,9 @@ pub struct ResidentBreakdown {
     /// Sum of every currently-registered dynamically-linked module's
     /// original byte length.
     pub dyn_modules: usize,
-    /// The pooling allocator's keep-resident floor:
-    /// `pool_total_instances * (LINEAR_MEMORY_KEEP_RESIDENT + TABLE_KEEP_RESIDENT)`.
+    /// The pooling allocator's per-instance keep-resident cap times
+    /// `pool_total_instances`: 2 MiB per instance, or 9 MiB when the
+    /// dirty-page reset is active (see [`WasmCombustor::pool_reset`]).
     pub pool_keep_resident: usize,
 }
 
@@ -350,6 +345,8 @@ pub struct WasmCombustor {
     /// compiled with LICM on, by a short-lived compile-only engine whose
     /// output is deserialized here (see `build_plugin_module`).
     engine: Engine,
+    /// How `engine` resets a recycled pool instance, fixed when it was built.
+    pool_reset: PoolReset,
     /// Separate engines for nested `WebAssembly.*` modules loaded inside a
     /// script (see [`NestedEngines`]).
     nested: NestedEngines,
@@ -433,7 +430,7 @@ pub struct WasmCombustor {
 
 impl WasmCombustor {
     pub fn new(config: WasmConfig) -> Result<Self> {
-        let engine = build_engine(&config)?;
+        let (engine, pool_reset) = build_engine(&config)?;
         let nested = build_nested_engines(&config)?;
         let plugin_module = build_plugin_module(&engine, &config)?.0;
 
@@ -483,6 +480,7 @@ impl WasmCombustor {
 
         Ok(Self {
             engine,
+            pool_reset,
             nested,
             source_store: HopscotchMap::new(),
             bytecode_cache: HopscotchMap::new(),
@@ -531,6 +529,12 @@ impl WasmCombustor {
         total.fetch_sub(bytes, Ordering::AcqRel);
     }
 
+    /// The reset mode of this combustor's engine. Log it or export it to see
+    /// whether recycled instances are reset by dirty pages and, if not, why.
+    pub fn pool_reset(&self) -> &PoolReset {
+        &self.pool_reset
+    }
+
     /// Measure this combustor's resident-byte breakdown right now. Not
     /// free - the plugin module is re-serialized on every call - so
     /// this is for occasional verification / true-up, never a hot path.
@@ -547,7 +551,7 @@ impl WasmCombustor {
             sealed_modules: self.sealed_modules_bytes.load(Ordering::Acquire),
             dyn_modules: self.dyn_modules_bytes.load(Ordering::Acquire),
             pool_keep_resident: self.pool_total_instances as usize
-                * (LINEAR_MEMORY_KEEP_RESIDENT + TABLE_KEEP_RESIDENT),
+                * self.pool_reset.keep_resident_per_instance(),
         }
     }
 
@@ -1524,12 +1528,12 @@ impl Drop for WasmCombustor {
 ///   [`WasmConfig::pool_max_linear_memory_bytes`] (defaults:
 ///   [`POOL_TOTAL_MEMORIES`] instances, [`max_linear_memory_bytes`] each).
 ///   Slot-affine reuse means re-instantiation skips page zeroing for the
-///   first `LINEAR_MEMORY_KEEP_RESIDENT` bytes. Cross-platform.
+///   first keep-resident bytes, or for all but the dirtied pages when the
+///   dirty-page reset is active (see [`WasmCombustor::pool_reset`]).
+///   Cross-platform.
 ///
-/// Optional sub-features (memory protection keys, etc.) that are
-/// platform-specific would be runtime-probed here and silently fall
-/// back if unsupported. None are currently enabled - the defaults above
-/// already saturate commodity hardware throughput.
+/// Memory protection keys are not enabled: the defaults above already
+/// saturate commodity hardware throughput.
 ///
 /// `compile_cache_dir` (see [`WasmConfig::compile_cache_dir`]) enables
 /// wasmtime's on-disk compilation cache rooted at the given absolute
@@ -1584,28 +1588,58 @@ fn base_metered_config(wasm_config: &WasmConfig) -> Config {
     config
 }
 
-fn build_engine(wasm_config: &WasmConfig) -> Result<Engine> {
-    let mut config = base_metered_config(wasm_config);
-
-    let total_instances = wasm_config
-        .pool_total_instances
-        .unwrap_or(POOL_TOTAL_MEMORIES);
-    let max_memory_size = wasm_config
+/// The per-instance linear-memory cap of the runtime engine's pool.
+pub(crate) fn pool_max_memory_size(wasm_config: &WasmConfig) -> usize {
+    wasm_config
         .pool_max_linear_memory_bytes
         .map(|bytes| bytes.min(WASM32_MAX_LINEAR_MEMORY_BYTES))
-        .unwrap_or_else(max_linear_memory_bytes);
+        .unwrap_or_else(max_linear_memory_bytes)
+}
+
+/// The runtime engine with `total_instances` pool slots and the given reset
+/// mode. The startup self-test builds a one-instance copy of it so it runs
+/// on the same settings as the real engine.
+pub(crate) fn build_pooled_engine(
+    wasm_config: &WasmConfig,
+    total_instances: u32,
+    reset: &PoolReset,
+) -> Result<Engine> {
+    let mut config = base_metered_config(wasm_config);
 
     let mut pool = PoolingAllocationConfig::default();
     pool.total_core_instances(total_instances);
     pool.total_memories(total_instances);
-    pool.max_memory_size(max_memory_size);
-    pool.linear_memory_keep_resident(LINEAR_MEMORY_KEEP_RESIDENT);
-    pool.table_keep_resident(TABLE_KEEP_RESIDENT);
+    pool.max_memory_size(pool_max_memory_size(wasm_config));
+    reset.apply(&mut pool);
     pool.table_elements(POOL_TABLE_ELEMENTS);
 
     config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
 
     Engine::new(&config).map_err(|e| AfterburnerError::Engine(format!("engine init: {e}")))
+}
+
+/// The runtime engine and the reset mode it runs in. The mode is the
+/// process-wide self-test result, or the full reset when a later restriction
+/// (a sandbox that blocks the page scan) stops the engine from building with it.
+fn build_engine(wasm_config: &WasmConfig) -> Result<(Engine, PoolReset)> {
+    let reset = PoolReset::resolve(
+        || build_pooled_engine(wasm_config, 1, &PoolReset::DirtyPages),
+        pool_max_memory_size(wasm_config),
+    );
+    let total_instances = wasm_config
+        .pool_total_instances
+        .unwrap_or(POOL_TOTAL_MEMORIES);
+    match build_pooled_engine(wasm_config, total_instances, reset) {
+        Ok(engine) => Ok((engine, reset.clone())),
+        Err(e) if reset.dirty_pages() => {
+            let reason = FullResetReason::Failed(e.to_string());
+            ab_event!(Level::Warn, "wasm.pool.reset", "mode" => "full", "reason" => reason.to_string());
+            let full = PoolReset::Full(reason);
+            let engine = build_pooled_engine(wasm_config, total_instances, &full)?;
+            Ok((engine, full))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Short-lived compile-only engine for the built-in plugin: the runtime
@@ -2950,7 +2984,7 @@ mod tests {
     #[test]
     fn plugin_is_precompiled_with_licm_and_loads_into_the_runtime_engine() {
         let cfg = WasmConfig::default();
-        let runtime = build_engine(&cfg).unwrap();
+        let runtime = build_engine(&cfg).unwrap().0;
         let compile = build_plugin_compile_engine(&cfg).unwrap();
         assert_ne!(
             fold_compat_hash(runtime.precompile_compatibility_hash()),
@@ -3113,7 +3147,10 @@ mod tests {
         assert_eq!(r.bytecode_cache, 0);
         assert_eq!(r.sealed_modules, 0);
         assert_eq!(r.dyn_modules, 0);
-        assert!(r.pool_keep_resident > 0);
+        assert_eq!(
+            r.pool_keep_resident,
+            POOL_TOTAL_MEMORIES as usize * c.pool_reset().keep_resident_per_instance()
+        );
     }
 
     #[test]

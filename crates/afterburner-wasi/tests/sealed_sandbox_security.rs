@@ -1326,3 +1326,84 @@ fn daemon_outbound_udp_works_without_listen_grant() {
     drop(pool);
     rt.shutdown_timeout(Duration::from_secs(2));
 }
+
+// ---------------------------------------------------------------------
+// Recycled pool instances never expose the previous call's state
+// ---------------------------------------------------------------------
+
+#[test]
+fn script_globals_do_not_survive_between_thrusts() {
+    let c = combustor();
+    let id = c
+        .ignite(
+            r#"
+        module.exports = () => {
+            if (globalThis.__leak !== undefined) return "leaked global";
+            globalThis.__leak = 1;
+            return "clean";
+        };
+        "#,
+        )
+        .unwrap();
+    for round in 0..20 {
+        let out = c.thrust(&id, &json!(null), &sealed_limits()).unwrap();
+        assert_eq!(out, json!("clean"), "round {round}");
+    }
+}
+
+#[test]
+fn recycled_pool_slot_is_pristine_on_the_combustor_engine() {
+    use wasmtime::{Func, Instance, Module, Ref, Store};
+
+    const MEMORY_BYTES: usize = 256 * 65536;
+    const IMAGE_OFFSET: usize = 65536;
+    const IMAGE: &[u8] = b"afterburner";
+    const DIRTY_FROM: usize = 131072;
+    const OS_PAGE: usize = 4096;
+
+    let c = combustor();
+    let engine = c.engine();
+    let module = Module::new(
+        engine,
+        r#"(module (memory (export "m") 256) (table (export "t") 1024 funcref)
+            (data (i32.const 65536) "afterburner"))"#,
+    )
+    .unwrap();
+    let mut expected = vec![0u8; MEMORY_BYTES];
+    expected[IMAGE_OFFSET..IMAGE_OFFSET + IMAGE.len()].copy_from_slice(IMAGE);
+
+    let mut first_ptr = None;
+    for round in 0..4 {
+        let mut store = Store::new(engine, ());
+        let instance = Instance::new(&mut store, &module, &[]).unwrap();
+        let memory = instance.get_memory(&mut store, "m").unwrap();
+        let table = instance.get_table(&mut store, "t").unwrap();
+
+        let ptr = memory.data_ptr(&store) as usize;
+        assert_eq!(
+            *first_ptr.get_or_insert(ptr),
+            ptr,
+            "round {round}: slot reused"
+        );
+        assert!(
+            memory.data(&store) == expected.as_slice(),
+            "round {round}: memory"
+        );
+        for i in 0..table.size(&store) {
+            assert!(
+                matches!(table.get(&mut store, i), Some(Ref::Func(None))),
+                "round {round}: table element {i}"
+            );
+        }
+
+        let func = Func::wrap(&mut store, || {});
+        let data = memory.data_mut(&mut store);
+        for page in DIRTY_FROM / OS_PAGE..MEMORY_BYTES / OS_PAGE {
+            data[page * OS_PAGE + 17] = 0xA5;
+        }
+        data[IMAGE_OFFSET + 3] = 0xA5;
+        for i in [0, 600] {
+            table.set(&mut store, i, Ref::Func(Some(func))).unwrap();
+        }
+    }
+}

@@ -141,6 +141,14 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
+      - name: pool reset mode
+        run: >-
+          cargo nextest run
+          --archive-file ${{ runner.temp }}/nextest-wasi.tar.zst
+          --workspace-remap .
+          --no-fail-fast
+          --success-output immediate
+          pool_reset_mode_report
       - name: nextest run (shard ${{ matrix.shard }}/6)
         run: >-
           cargo nextest run

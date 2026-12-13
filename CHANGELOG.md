@@ -5,6 +5,16 @@ All notable changes to afterburner are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Performance
+
+- Recycled pool instances are reset by restoring only the pages the call dirtied when a startup
+  self-test shows that the kernel's dirty-page scan restores recycled instances (needs Linux 6.7
+  or newer; a kernel that fails the self-test keeps the previous reset). Measured with a
+  corrected scan on a development machine: 150 to 0.01 page faults and 440 us to 247 us per
+  one-row JS call. `WasmCombustor::pool_reset()` reports the mode and the reason, and
+  `ResidentBreakdown::pool_keep_resident` counts a cap of 9 MiB per instance instead of 2 MiB in
+  that mode.
+
 ### Security
 
 - Enforce `Manifold` capability gates and `FuelGauge` resource bounds uniformly across host
@@ -35,9 +45,11 @@ All notable changes to afterburner are documented here. This project adheres to
   `WasmConfig::spawn_epoch_ticker`, `parallel_compilation`, and `ticker_governance` from
   `WasmCombustor`. A nested call under `FuelGauge::fuel` runs on a fuel-metered engine and is
   charged exact fuel, so it is bounded even when nothing ticks an epoch; other nested calls use
-  epoch interruption only. An embedder that opts out of the ticker should call
-  `WasmCombustor::increment_epoch()`: ticking `engine()` alone still bounds JS and precompiled
-  modules, but nested `WebAssembly.*` wall-clock timeouts need `increment_epoch()`.
+  epoch interruption only. A standalone `WasmLoader` meters fuel only when built with
+  `WasmLoader::metered`, and rejects a fuel budget otherwise. An embedder that opts out of the
+  ticker should call `WasmCombustor::increment_epoch()`: ticking `engine()` alone still bounds
+  JS and precompiled modules, but nested `WebAssembly.*` wall-clock timeouts need
+  `increment_epoch()`.
 - Outbound UDP (`dgram.Socket.prototype.send` implicit `bind(0)`) is permitted under
   `NetAccess::OutboundFull` without requiring a `ListenAccess` grant; explicit non-zero port
   binds remain gated on `ListenAccess`.
