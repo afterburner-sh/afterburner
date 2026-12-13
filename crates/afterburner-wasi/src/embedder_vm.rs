@@ -386,7 +386,13 @@ pub fn shared_epoch_vm_with(nan: NanMode) -> Result<&'static EmbedderVm> {
             afterburner_core::threads::ThreadKind::Background,
             0,
             "afterburner-embedder-epoch-ticker".into(),
-            move || crate::chamber::run_epoch_ticker(&ticker_engine, ticker_clock, || true),
+            move || {
+                crate::chamber::run_epoch_ticker(
+                    std::slice::from_ref(&ticker_engine),
+                    ticker_clock,
+                    || true,
+                )
+            },
         )
         .map_err(|e| format!("spawning epoch ticker: {e}"))?;
         Ok(EmbedderVm {
@@ -1527,7 +1533,9 @@ impl EmbedderVm {
             )
         };
 
-        let ctx = builder.build_p1();
+        let now = std::time::Instant::now();
+        let deadline = timeout.and_then(|d| now.checked_add(d));
+        let ctx = builder.build_p1().deadline(deadline);
         let state = EmbedderState {
             wasi: Some(WasiStateInner { ctx, stdout: pipe }),
             pyodide_memory: None,
@@ -1597,9 +1605,7 @@ impl EmbedderVm {
         // which only `deterministic_engine_with_epoch` turns on. `ticks / 2`
         // of `u64::MAX` at `EPOCH_TICK_PERIOD_MS` per tick outlives any run.
         let ticks = match timeout {
-            Some(d) => {
-                crate::chamber::deadline_ticks(self.epoch_clock(), d, std::time::Instant::now())
-            }
+            Some(d) => crate::chamber::deadline_ticks(self.epoch_clock(), d, now),
             None => u64::MAX / 2,
         };
         store.set_epoch_deadline(ticks);
@@ -1679,7 +1685,10 @@ impl EmbedderVm {
                     .or_else(|| e.chain().find_map(|cause| cause.downcast_ref::<I32Exit>()));
                 if let Some(exit) = i32_exit {
                     exit.0 as i64
-                } else if let Some(t) = e.downcast_ref::<Trap>() {
+                } else if let Some(t) = e
+                    .downcast_ref::<Trap>()
+                    .or_else(|| e.chain().find_map(|cause| cause.downcast_ref::<Trap>()))
+                {
                     return match t {
                         Trap::OutOfFuel => Err(AfterburnerError::FuelExhausted),
                         Trap::Interrupt => Err(AfterburnerError::Timeout),
@@ -1748,7 +1757,10 @@ impl EmbedderVm {
                     .or_else(|| e.chain().find_map(|cause| cause.downcast_ref::<I32Exit>()));
                 if let Some(exit) = i32_exit {
                     CommandOutcome::Exited(exit.0)
-                } else if let Some(t) = e.downcast_ref::<Trap>() {
+                } else if let Some(t) = e
+                    .downcast_ref::<Trap>()
+                    .or_else(|| e.chain().find_map(|cause| cause.downcast_ref::<Trap>()))
+                {
                     match t {
                         Trap::OutOfFuel => CommandOutcome::OutOfFuel,
                         Trap::Interrupt => CommandOutcome::Timeout,

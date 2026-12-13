@@ -528,16 +528,16 @@ pub(crate) fn wire_mechanical_env_funcs(
     // Total scratch: 48 bytes. We write them at `mem_len - 512` and
     // write `mem_len - 512` into `*res`.
 
-    #[cfg(feature = "daemon")]
+    #[cfg(all(feature = "daemon", feature = "node-dns"))]
     wire_getaddrinfo(linker)?;
 
-    #[cfg(not(feature = "daemon"))]
+    #[cfg(not(all(feature = "daemon", feature = "node-dns")))]
     def!("getaddrinfo", |_: Caller<'_, EmbedderState>,
                          _n: i32,
                          _s: i32,
                          _h: i32,
                          _r: i32|
-     -> i32 { 8 }); // EAI_FAIL (no network in sealed mode)
+     -> i32 { 8 }); // EAI_FAIL (no network/DNS in sealed or no-dns mode)
 
     #[cfg(not(feature = "daemon"))]
     def!("getnameinfo", |_: Caller<'_, EmbedderState>,
@@ -1091,17 +1091,17 @@ pub fn wire_pyodide028_env_stubs(
     //
     // In sealed (non-daemon) mode, getaddrinfo returns EAI_FAIL so Python
     // raises `socket.gaierror` and network code fails fast with a clear error.
-    #[cfg(feature = "daemon")]
+    #[cfg(all(feature = "daemon", feature = "node-dns"))]
     wire_getaddrinfo(linker)?;
     #[cfg(feature = "daemon")]
     wire_getnameinfo(linker)?;
-    #[cfg(not(feature = "daemon"))]
+    #[cfg(not(all(feature = "daemon", feature = "node-dns")))]
     def!("getaddrinfo", |_: Caller<'_, EmbedderState>,
                          _n: i32,
                          _s: i32,
                          _h: i32,
                          _r: i32|
-     -> i32 { 8 }); // EAI_FAIL - no network in sealed mode
+     -> i32 { 8 }); // EAI_FAIL - no network/DNS in sealed or no-dns mode
     #[cfg(not(feature = "daemon"))]
     def!("getnameinfo", |_: Caller<'_, EmbedderState>,
                          _sa: i32,
@@ -1231,7 +1231,7 @@ fn wire_getnameinfo(linker: &mut Linker<EmbedderState>) -> Result<()> {
 ///   [24] ai_canonname i32 = 0 (null)
 ///   [28] ai_next      i32 = 0 (null)
 /// `sockaddr_in` follows at offset +32 (16 bytes).
-#[cfg(feature = "daemon")]
+#[cfg(all(feature = "daemon", feature = "node-dns"))]
 fn wire_getaddrinfo(linker: &mut Linker<EmbedderState>) -> Result<()> {
     linker
         .func_wrap(
@@ -1252,17 +1252,21 @@ fn wire_getaddrinfo(linker: &mut Linker<EmbedderState>) -> Result<()> {
                     Some(m) => m,
                     None => return EAI_FAIL,
                 };
-                // Read hostname from guest memory.
+                // Read hostname from guest memory with bounded slicing so a
+                // malformed or unterminated guest pointer can never panic.
                 let hostname: String = {
                     let mem = mem_handle.data(&caller);
                     let ptr = node as u32 as usize;
-                    if ptr >= mem.len() {
+                    let Some(tail) = mem.get(ptr..) else {
                         return EAI_FAIL;
-                    }
-                    let end = mem[ptr..].iter().position(|&b| b == 0).unwrap_or(255);
-                    match std::str::from_utf8(&mem[ptr..ptr + end]) {
-                        Ok(s) => s.to_string(),
-                        Err(_) => return EAI_FAIL,
+                    };
+                    let end = tail
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or_else(|| tail.len().min(255));
+                    match tail.get(..end).and_then(|s| std::str::from_utf8(s).ok()) {
+                        Some(s) => s.to_string(),
+                        None => return EAI_FAIL,
                     }
                 };
                 if hostname.is_empty() {
@@ -1276,12 +1280,13 @@ fn wire_getaddrinfo(linker: &mut Linker<EmbedderState>) -> Result<()> {
                 } else {
                     let mem = mem_handle.data(&caller);
                     let svc_ptr = service as u32 as usize;
-                    let svc_end = mem
+                    let svc_str = mem
                         .get(svc_ptr..)
-                        .and_then(|s| s.iter().position(|&b| b == 0))
-                        .unwrap_or(0);
-                    let svc_str =
-                        std::str::from_utf8(&mem[svc_ptr..svc_ptr + svc_end]).unwrap_or("");
+                        .and_then(|tail| {
+                            let end = tail.iter().position(|&b| b == 0)?;
+                            std::str::from_utf8(tail.get(..end)?).ok()
+                        })
+                        .unwrap_or("");
                     // Parse as integer first; fall back to well-known service names.
                     svc_str.parse::<u16>().unwrap_or(match svc_str {
                         "https" => 443,
@@ -1350,8 +1355,11 @@ fn wire_getaddrinfo(linker: &mut Linker<EmbedderState>) -> Result<()> {
                 // Write *res = &addrinfo:
                 let ai_ptr = ai_off as i32;
                 let res_ptr = res as u32 as usize;
-                if res_ptr + 4 <= mem.len() {
-                    mem[res_ptr..res_ptr + 4].copy_from_slice(&ai_ptr.to_le_bytes());
+                if let Some(dst) = res_ptr
+                    .checked_add(4)
+                    .and_then(|end| mem.get_mut(res_ptr..end))
+                {
+                    dst.copy_from_slice(&ai_ptr.to_le_bytes());
                 }
                 0
             },

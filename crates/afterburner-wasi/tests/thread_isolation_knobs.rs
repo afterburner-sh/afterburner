@@ -21,6 +21,7 @@
 //! dedicated single-test integration binary, is nothing.
 #![cfg(target_os = "linux")]
 
+use afterburner_core::Combustor;
 use afterburner_wasi::{WasmCombustor, WasmConfig};
 
 /// Zero-import WAT module, several exported functions so a real compile
@@ -139,5 +140,103 @@ fn parallel_compilation_and_epoch_ticker_are_independently_attributable() {
              {available_parallelism}-core host; before={baseline} after={}",
             thread_count()
         );
+    }
+
+    // ---- Phase 4: nested WebAssembly under timeout spawns no ticker --
+    // `thrust()` lazily initializes the process-global nuclei executor once,
+    // so warm that up with a trivial script first, then verify nested
+    // WebAssembly under `timeout_ms` adds zero threads (no ungoverned
+    // `afterburner-wasm-loader-epoch` or `afterburner-epo*` thread).
+    {
+        let combustor = WasmCombustor::new(WasmConfig {
+            parallel_compilation: Some(false),
+            spawn_epoch_ticker: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        let limits = afterburner_core::FuelGauge {
+            timeout_ms: Some(5_000),
+            ..afterburner_core::FuelGauge::default()
+        };
+        let warmup_id = combustor.ignite("module.exports = () => 1;").unwrap();
+        assert_eq!(
+            combustor
+                .thrust(&warmup_id, &serde_json::json!(null), &limits)
+                .unwrap(),
+            serde_json::json!(1)
+        );
+        let after_warmup = thread_count();
+
+        let nested_id = combustor
+            .ignite(
+                r#"module.exports = () => {
+                    const wasm = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,7,5,1,1,102,0,0,10,6,1,4,0,65,42,11]);
+                    const inst = new WebAssembly.Instance(new WebAssembly.Module(wasm));
+                    return inst.exports.f();
+                };"#,
+            )
+            .unwrap();
+        let out = combustor
+            .thrust(&nested_id, &serde_json::json!(null), &limits)
+            .unwrap();
+        assert_eq!(out, serde_json::json!(42));
+        assert_eq!(
+            thread_count(),
+            after_warmup,
+            "nested WebAssembly under timeout_ms with spawn_epoch_ticker(false) must add zero \
+             threads beyond the executor warmup; names={:?}",
+            thread_names()
+        );
+        assert!(
+            !thread_names()
+                .iter()
+                .any(|name| name.starts_with("afterburner-")),
+            "no afterburner epoch ticker thread should exist when spawn_epoch_ticker(false); \
+             names={:?}",
+            thread_names()
+        );
+
+        // Zero threads must not mean unbounded: with nothing ticking any
+        // engine, a nested infinite loop under a fuel budget still stops.
+        let spin = wat::parse_str(r#"(module (func (export "spin") (loop (br 0))))"#).unwrap();
+        let bytes = spin
+            .iter()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let spin_id = combustor
+            .ignite(&format!(
+                r#"module.exports = () => {{
+                    const inst = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([{bytes}])));
+                    inst.exports.spin();
+                    return 'unbounded';
+                }};"#
+            ))
+            .unwrap();
+        let fuel_limits = afterburner_core::FuelGauge {
+            fuel: Some(50_000_000),
+            timeout_ms: Some(60_000),
+            ..afterburner_core::FuelGauge::default()
+        };
+        // Run it on a helper thread so a lost bound fails here instead of
+        // hanging the test.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let combustor = std::sync::Arc::new(combustor);
+        let runner = {
+            let combustor = std::sync::Arc::clone(&combustor);
+            std::thread::spawn(move || {
+                let _ = tx.send(combustor.thrust(&spin_id, &serde_json::json!(null), &fuel_limits));
+            })
+        };
+        let err = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("nested infinite loop under a fuel budget did not stop")
+            .unwrap_err();
+        assert!(
+            matches!(err, afterburner_core::AfterburnerError::FuelExhausted),
+            "nested infinite loop under a fuel budget must exhaust it, got {err:?}"
+        );
+        runner.join().unwrap();
+        assert_eq!(thread_count(), after_warmup);
     }
 }

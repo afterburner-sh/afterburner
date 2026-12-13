@@ -129,13 +129,15 @@ struct ImmortalLog {
 const MA: MemArg = MemArg {
     offset: 0,
     align: 2,
-    memory_index: 0,
+    target: wasm_encoder::MemArgTarget::Memory(0),
+    ordering: None,
 };
 fn ma_off(off: u64) -> MemArg {
     MemArg {
         offset: off,
         align: 2,
-        memory_index: 0,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
     }
 }
 

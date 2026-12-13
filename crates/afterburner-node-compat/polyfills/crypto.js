@@ -440,7 +440,7 @@ __register_module('crypto', function(module, exports, require) {
         var canonical = canonicalAlgo(algo);
         if (streamingHostPresent()) {
             var handle = globalThis.__host_crypto_sign_open(canonical);
-            if (!handle) throw new Error('crypto.createSign: ' + canonical + ' not supported');
+            if (!handle) throwOpenErr('createSign', canonical);
             return {
                 update: function(d) {
                     var buf = Buffer.isBuffer(d) ? d : Buffer.from(String(d));
@@ -472,7 +472,7 @@ __register_module('crypto', function(module, exports, require) {
         var canonical = canonicalAlgo(algo);
         if (streamingHostPresent() && typeof globalThis.__host_crypto_verify_finalize === 'function') {
             var handle = globalThis.__host_crypto_sign_open(canonical);
-            if (!handle) throw new Error('crypto.createVerify: ' + canonical + ' not supported');
+            if (!handle) throwOpenErr('createVerify', canonical);
             return {
                 update: function(d) {
                     var buf = Buffer.isBuffer(d) ? d : Buffer.from(String(d));

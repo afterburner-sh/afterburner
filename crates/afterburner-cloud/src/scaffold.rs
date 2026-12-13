@@ -78,6 +78,7 @@ pub fn manifold_from(o: &ScaffoldOpts) -> Manifold {
         m.net = NetAccess::OutboundFull(None);
         m.crypto = true;
         m.child_process = true;
+        m.worker = true;
         m.env = EnvAccess::Full;
         return m;
     }

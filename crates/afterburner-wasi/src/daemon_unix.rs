@@ -28,6 +28,8 @@
 //! kovan channels for events. **No `Mutex` anywhere.**
 
 use crate::daemon_net::spawn_abortable;
+use afterburner_core::{ListenAccess, Manifold, NetAccess};
+use afterburner_node_compat::fs_host;
 use kovan_channel::flavors::bounded::{
     Receiver as BoundedRx, Sender as BoundedTx, channel as bounded_channel,
 };
@@ -141,6 +143,7 @@ enum WriteCmd {
 /// Unix-domain socket coordinator for AF_UNIX SOCK_STREAM and SOCK_DGRAM.
 pub struct DaemonUnix {
     runtime: Handle,
+    manifold: Manifold,
     next_conn_id: AtomicI32,
     next_server_id: AtomicI32,
     next_dgram_id: AtomicI32,
@@ -163,10 +166,19 @@ impl std::fmt::Debug for DaemonUnix {
 }
 
 impl DaemonUnix {
+    /// Construct a `DaemonUnix` coordinator with a sealed manifold (fail-closed).
+    /// Callers with an explicit capability profile should use [`Self::with_manifold`].
     pub fn new(runtime: Handle) -> Arc<Self> {
+        Self::with_manifold(runtime, Manifold::sealed())
+    }
+
+    /// Construct a `DaemonUnix` coordinator enforcing `manifold` on every
+    /// connect, listen, bind, and send operation.
+    pub fn with_manifold(runtime: Handle, manifold: Manifold) -> Arc<Self> {
         let (tx, rx) = bounded_channel::<UnixEvent>(4096);
         Arc::new(Self {
             runtime,
+            manifold,
             next_conn_id: AtomicI32::new(1),
             next_server_id: AtomicI32::new(1),
             next_dgram_id: AtomicI32::new(1),
@@ -202,8 +214,14 @@ impl DaemonUnix {
         if path.is_empty() {
             return errors::E_BAD_PATH;
         }
+        if !matches!(self.manifold.net, NetAccess::OutboundFull(_)) {
+            return errors::E_PERMISSION;
+        }
+        let Ok(resolved) = fs_host::validate_read(path, &self.manifold.fs) else {
+            return errors::E_PERMISSION;
+        };
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
-        let handle = self.spawn_client_task(conn_id, path.to_string());
+        let handle = self.spawn_client_task(conn_id, resolved.to_string_lossy().into_owned());
         self.conns.insert(conn_id, handle);
         self.alive_conns.fetch_add(1, Ordering::Release);
         conn_id
@@ -276,12 +294,43 @@ impl DaemonUnix {
             *last_error = "unix.listen: empty path".into();
             return errors::E_BAD_PATH;
         }
-        // Remove stale socket file first (mirrors Python's os.unlink before bind).
-        let _ = std::fs::remove_file(path);
+        if matches!(self.manifold.listen, ListenAccess::None) {
+            *last_error = "permission denied: unix.listen not granted by manifold".into();
+            return errors::E_PERMISSION;
+        }
+        let resolved = match fs_host::validate_write(path, &self.manifold.fs) {
+            Ok(p) => p,
+            Err(e) => {
+                *last_error = e.to_string();
+                return errors::E_PERMISSION;
+            }
+        };
+        // Remove stale socket file ONLY after validating write permission,
+        // without following symlinks and only if the existing entry is a Unix
+        // socket — never unlink symlinks, regular files, or directories.
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && !meta.file_type().is_socket()
+        {
+            *last_error = format!("unix.listen({path}): refusing to overwrite non-socket entry");
+            return errors::E_OTHER;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+            if meta.file_type().is_socket() {
+                let _ = std::fs::remove_file(&resolved);
+            } else {
+                *last_error =
+                    format!("unix.listen({path}): refusing to overwrite non-socket entry");
+                return errors::E_OTHER;
+            }
+        }
 
         // UnixListener::bind is synchronous; it runs inside the runtime so the
         // listener registers with a shard before the accept-loop task owns it.
-        let listener = match self.runtime.block_on(async { UnixListener::bind(path) }) {
+        let listener = match self
+            .runtime
+            .block_on(async { UnixListener::bind(&resolved) })
+        {
             Ok(l) => l,
             Err(e) => {
                 *last_error = format!("unix.listen({path}): {e}");
@@ -325,8 +374,22 @@ impl DaemonUnix {
             *last_error = "unix.bind_dgram: empty path".into();
             return errors::E_BAD_PATH;
         }
+        if matches!(self.manifold.listen, ListenAccess::None) {
+            *last_error = "permission denied: unix.bind_dgram not granted by manifold".into();
+            return errors::E_PERMISSION;
+        }
+        let resolved = match fs_host::validate_write(path, &self.manifold.fs) {
+            Ok(p) => p,
+            Err(e) => {
+                *last_error = e.to_string();
+                return errors::E_PERMISSION;
+            }
+        };
         let socket_id = self.next_dgram_id.fetch_add(1, Ordering::Relaxed);
-        let sock = match self.runtime.block_on(async { UnixDatagram::bind(path) }) {
+        let sock = match self
+            .runtime
+            .block_on(async { UnixDatagram::bind(&resolved) })
+        {
             Ok(s) => Arc::new(s),
             Err(e) => {
                 *last_error = format!("unix.bind_dgram({path}): {e}");
@@ -361,8 +424,19 @@ impl DaemonUnix {
             *last_error = "unix.send_dgram: empty dest path".into();
             return errors::E_BAD_PATH;
         }
+        if !matches!(self.manifold.net, NetAccess::OutboundFull(_)) {
+            *last_error = "permission denied: unix.send_dgram not granted by manifold".into();
+            return errors::E_PERMISSION;
+        }
+        let resolved = match fs_host::validate_read(dest_path, &self.manifold.fs) {
+            Ok(p) => p,
+            Err(e) => {
+                *last_error = e.to_string();
+                return errors::E_PERMISSION;
+            }
+        };
         let socket = handle.socket.clone();
-        let dest = dest_path.to_string();
+        let dest = resolved.to_string_lossy().into_owned();
         let payload_owned = payload.to_vec();
         let result = self
             .runtime

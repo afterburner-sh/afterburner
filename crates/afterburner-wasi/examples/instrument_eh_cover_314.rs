@@ -168,7 +168,8 @@ impl Reencode for EhCover {
         let ma = MemArg {
             offset: 0,
             align: 2,
-            memory_index: 0,
+            target: wasm_encoder::MemArgTarget::Memory(0),
+            ordering: None,
         };
         let bump = |f: &mut Function, off: i32| {
             f.instruction(&Instruction::I32Const(SCRATCH as i32 + off));

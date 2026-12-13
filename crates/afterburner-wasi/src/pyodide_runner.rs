@@ -1046,7 +1046,8 @@ pub fn run_python_with_net(python_source: &str, opts: PythonNetOpts) -> Result<P
     let daemon_dgram_py =
         crate::daemon_dgram::DaemonDgram::new(opts.runtime.clone(), opts.manifold.clone());
     #[cfg(unix)]
-    let daemon_unix = crate::daemon_unix::DaemonUnix::new(opts.runtime.clone());
+    let daemon_unix =
+        crate::daemon_unix::DaemonUnix::with_manifold(opts.runtime.clone(), opts.manifold.clone());
     run_pyodide_with_daemon(
         &rt,
         python_source,

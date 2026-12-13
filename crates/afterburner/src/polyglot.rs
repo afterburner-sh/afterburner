@@ -93,7 +93,7 @@ impl From<ScriptOutcome> for Outcome {
     }
 }
 
-#[cfg(feature = "wasm")]
+#[cfg(feature = "wasm-slim")]
 impl From<afterburner_wasi::pyodide_runner::PyodideRunOutput> for Outcome {
     fn from(p: afterburner_wasi::pyodide_runner::PyodideRunOutput) -> Self {
         Self {
@@ -105,7 +105,7 @@ impl From<afterburner_wasi::pyodide_runner::PyodideRunOutput> for Outcome {
     }
 }
 
-#[cfg(feature = "wasm")]
+#[cfg(feature = "wasm-slim")]
 impl From<afterburner_wasi::ruby_runner::RubyRunOutput> for Outcome {
     fn from(r: afterburner_wasi::ruby_runner::RubyRunOutput) -> Self {
         Self {
@@ -148,26 +148,26 @@ pub(crate) fn dispatch_run_source(
                 .into(),
         )),
 
-        #[cfg(feature = "wasm")]
+        #[cfg(feature = "wasm-slim")]
         Language::Python => {
             let out = afterburner_wasi::pyodide_runner::run_python(source)?;
             Ok(Outcome::from(out))
         }
 
-        #[cfg(not(feature = "wasm"))]
+        #[cfg(not(feature = "wasm-slim"))]
         Language::Python => Err(AfterburnerError::Engine(
-            "Python requires the `wasm` feature to be enabled".into(),
+            "Python requires the `wasm` or `wasm-slim` feature to be enabled".into(),
         )),
 
-        #[cfg(feature = "wasm")]
+        #[cfg(feature = "wasm-slim")]
         Language::Ruby => {
             let out = afterburner_wasi::ruby_runner::run_ruby(source)?;
             Ok(Outcome::from(out))
         }
 
-        #[cfg(not(feature = "wasm"))]
+        #[cfg(not(feature = "wasm-slim"))]
         Language::Ruby => Err(AfterburnerError::Engine(
-            "Ruby requires the `wasm` feature to be enabled".into(),
+            "Ruby requires the `wasm` or `wasm-slim` feature to be enabled".into(),
         )),
 
         Language::Rust | Language::Go | Language::C | Language::Cpp => {

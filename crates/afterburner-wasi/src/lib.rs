@@ -69,6 +69,7 @@ pub mod host_imports;
 pub mod intake;
 pub mod manifold_codec;
 pub mod nozzle;
+mod pool_reset;
 pub mod pyodide_bundle;
 /// Columnar-batch invocation primitive for the Python runtime - the
 /// `invoke_columnar` sibling of [`pyodide_runner`]'s `run_source` facade.
@@ -118,6 +119,7 @@ pub use daemon_shard_pool::{DaemonShardPool, ShardPoolConfig};
 pub use daemon_tls::{DaemonTls, TlsEvent};
 pub use daemon_workers::{DaemonWorkers, WorkerConfig, WorkerEvent};
 pub use manifold_codec::manifold_to_cli_args;
+pub use pool_reset::{FullResetReason, PoolReset};
 pub use wasm_engine::{ResidentBreakdown, WasmCombustor, WasmConfig};
 
 /// The Wizer-preinitialized Afterburner Javy plugin binary. Exposed for

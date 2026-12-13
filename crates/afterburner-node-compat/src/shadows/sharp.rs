@@ -38,14 +38,41 @@
 //! entry point. The JS bridge upstream wraps the message into an
 //! `Error` with `code: 'ERR_SHADOW_SHARP'`.
 
+use afterburner_core::Manifold;
 use base64::Engine as _;
 use fast_image_resize::images::Image;
 use fast_image_resize::{PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::{
-    DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader,
+    DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader, Limits as ImageLimits,
     codecs::{jpeg::JpegEncoder, png::PngEncoder, webp::WebPEncoder},
 };
 use std::io::Cursor;
+
+/// Default maximum decoded pixel buffer allocation (64 MiB) when
+/// `FuelGauge::memory_bytes` is unset.
+pub const DEFAULT_MAX_ALLOC: u64 = 64 * 1024 * 1024;
+/// Hard ceiling on image width or height in pixels.
+pub const MAX_IMAGE_DIM: u32 = 16_384;
+/// Maximum operations in a single sharp pipeline.
+pub const MAX_PIPELINE_OPS: usize = 64;
+/// Maximum layers in a single `composite` op.
+pub const MAX_COMPOSITE_LAYERS: usize = 32;
+/// Maximum Gaussian blur / sharpen sigma to prevent CPU-burn DoS.
+pub const MAX_BLUR_SIGMA: f64 = 100.0;
+
+fn effective_max_alloc(memory_bytes: Option<usize>) -> u64 {
+    memory_bytes
+        .map(|b| (b as u64).min(DEFAULT_MAX_ALLOC))
+        .unwrap_or(DEFAULT_MAX_ALLOC)
+}
+
+fn image_limits(max_alloc: u64) -> ImageLimits {
+    let mut limits = ImageLimits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(max_alloc);
+    limits
+}
 
 // ----- types --------------------------------------------------------------
 
@@ -196,10 +223,21 @@ struct Pipeline {
 /// encoded bytes. For `Output::Metadata`, returns an empty Vec -
 /// callers should use [`metadata`] for that path instead.
 pub fn run(pipeline_json: &str) -> Result<Vec<u8>, String> {
+    run_with_policy(pipeline_json, &Manifold::sealed(), None)
+}
+
+/// Like [`run`], enforcing `manifold.fs` on file sources and capping image
+/// allocations against `memory_bytes`.
+pub fn run_with_policy(
+    pipeline_json: &str,
+    manifold: &Manifold,
+    memory_bytes: Option<usize>,
+) -> Result<Vec<u8>, String> {
+    let max_alloc = effective_max_alloc(memory_bytes);
     let p = parse_pipeline(pipeline_json)?;
-    let mut img = decode_source(&p.source)?;
+    let mut img = decode_source(&p.source, manifold, max_alloc)?;
     for op in &p.ops {
-        img = apply_op(img, op)?;
+        img = apply_op(img, op, max_alloc)?;
     }
     encode_output(&img, &p.output)
 }
@@ -207,10 +245,20 @@ pub fn run(pipeline_json: &str) -> Result<Vec<u8>, String> {
 /// Inspect the source bytes and return JSON metadata
 /// `{width, height, format, channels, hasAlpha, space}`.
 pub fn metadata(source_json: &str) -> Result<String, String> {
+    metadata_with_policy(source_json, &Manifold::sealed(), None)
+}
+
+/// Like [`metadata`], enforcing `manifold.fs` on file sources and image limits.
+pub fn metadata_with_policy(
+    source_json: &str,
+    manifold: &Manifold,
+    memory_bytes: Option<usize>,
+) -> Result<String, String> {
+    let max_alloc = effective_max_alloc(memory_bytes);
     let s: serde_json::Value = serde_json::from_str(source_json)
         .map_err(|e| format!("sharp.metadata: bad source JSON: {e}"))?;
     let source = parse_source(&s)?;
-    metadata_for_source(&source)
+    metadata_for_source(&source, manifold, max_alloc)
 }
 
 /// Compute per-channel statistics on the decoded image. Mirrors
@@ -219,11 +267,21 @@ pub fn metadata(source_json: &str) -> Result<String, String> {
 /// kernel pass that costs more than the rest of the metadata combined
 /// and are rarely consumed.
 pub fn stats(source_json: &str) -> Result<String, String> {
+    stats_with_policy(source_json, &Manifold::sealed(), None)
+}
+
+/// Like [`stats`], enforcing `manifold.fs` on file sources and image limits.
+pub fn stats_with_policy(
+    source_json: &str,
+    manifold: &Manifold,
+    memory_bytes: Option<usize>,
+) -> Result<String, String> {
+    let max_alloc = effective_max_alloc(memory_bytes);
     let s: serde_json::Value = serde_json::from_str(source_json)
         .map_err(|e| format!("sharp.stats: bad source JSON: {e}"))?;
     let source = parse_source(&s)?;
-    let bytes = source_bytes(&source)?;
-    let img = image::load_from_memory(&bytes).map_err(|e| format!("sharp.stats: decode: {e}"))?;
+    let img = decode_source(&source, manifold, max_alloc)
+        .map_err(|e| e.replace("sharp:", "sharp.stats:"))?;
     let rgba = img.to_rgba8();
     let (w, h) = (rgba.width() as u64, rgba.height() as u64);
     let pixel_count = (w * h) as f64;
@@ -293,6 +351,12 @@ fn parse_pipeline(json: &str) -> Result<Pipeline, String> {
     )?;
     let ops = match v.get("ops") {
         Some(serde_json::Value::Array(arr)) => {
+            if arr.len() > MAX_PIPELINE_OPS {
+                return Err(format!(
+                    "sharp: pipeline ops count {} exceeds maximum ({MAX_PIPELINE_OPS})",
+                    arr.len()
+                ));
+            }
             arr.iter().map(parse_op).collect::<Result<Vec<_>, _>>()?
         }
         Some(_) => return Err("sharp: `ops` must be an array".into()),
@@ -430,8 +494,10 @@ fn parse_op(v: &serde_json::Value) -> Result<Op, String> {
                 .get("sigma")
                 .and_then(|x| x.as_f64())
                 .ok_or_else(|| "sharp.blur: `sigma` required".to_string())?;
-            if !(0.3..=1000.0).contains(&sigma) {
-                return Err("sharp.blur: sigma must be in [0.3, 1000]".into());
+            if !(0.3..=MAX_BLUR_SIGMA).contains(&sigma) {
+                return Err(format!(
+                    "sharp.blur: sigma must be in [0.3, {MAX_BLUR_SIGMA}]"
+                ));
             }
             Ok(Op::Blur(sigma as f32))
         }
@@ -452,14 +518,16 @@ fn parse_op(v: &serde_json::Value) -> Result<Op, String> {
             })
         }
         "sharpen" => {
-            let sigma = v.get("sigma").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+            let sigma = v.get("sigma").and_then(|x| x.as_f64()).unwrap_or(1.0);
             let flat = v.get("flat").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
             let jagged = v.get("jagged").and_then(|x| x.as_f64()).unwrap_or(2.0) as f32;
-            if sigma <= 0.0 {
-                return Err("sharp.sharpen: sigma must be > 0".into());
+            if !(sigma > 0.0 && sigma <= MAX_BLUR_SIGMA) {
+                return Err(format!(
+                    "sharp.sharpen: sigma must be in (0, {MAX_BLUR_SIGMA}]"
+                ));
             }
             Ok(Op::Sharpen {
-                sigma,
+                sigma: sigma as f32,
                 flat,
                 jagged,
             })
@@ -479,6 +547,12 @@ fn parse_op(v: &serde_json::Value) -> Result<Op, String> {
                 .get("layers")
                 .and_then(|x| x.as_array())
                 .ok_or_else(|| "sharp.composite: `layers` array required".to_string())?;
+            if arr.len() > MAX_COMPOSITE_LAYERS {
+                return Err(format!(
+                    "sharp.composite: {} layers exceeds maximum ({MAX_COMPOSITE_LAYERS})",
+                    arr.len()
+                ));
+            }
             let mut layers = Vec::with_capacity(arr.len());
             for layer in arr {
                 use base64::Engine;
@@ -541,29 +615,48 @@ fn parse_output(v: &serde_json::Value) -> Result<Output, String> {
 // ----- decode / metadata --------------------------------------------------
 
 /// Bytes backing a source. `Buffer` already owns them in memory, so we
-/// borrow rather than clone; `File` has to read from disk regardless.
-fn source_bytes(source: &Source) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+/// borrow rather than clone; `File` goes through `fs_host::read_file_sync`
+/// so `Manifold::fs` is strictly enforced.
+fn source_bytes<'a>(
+    source: &'a Source,
+    manifold: &Manifold,
+) -> Result<std::borrow::Cow<'a, [u8]>, String> {
     Ok(match source {
         Source::Buffer(b) => std::borrow::Cow::Borrowed(b),
         Source::File(p) => {
-            std::borrow::Cow::Owned(std::fs::read(p).map_err(|e| format!("sharp: read {p}: {e}"))?)
+            let bytes = crate::fs_host::read_file_sync(p, manifold).map_err(|e| e.to_string())?;
+            std::borrow::Cow::Owned(bytes)
         }
     })
 }
 
-fn decode_source(source: &Source) -> Result<DynamicImage, String> {
-    let bytes = source_bytes(source)?;
-    let reader = ImageReader::new(Cursor::new(&bytes))
+fn decode_bytes(bytes: &[u8], max_alloc: u64) -> Result<DynamicImage, String> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| format!("sharp: guess format: {e}"))?;
+    reader.limits(image_limits(max_alloc));
     reader.decode().map_err(|e| format!("sharp: decode: {e}"))
 }
 
-fn metadata_for_source(source: &Source) -> Result<String, String> {
-    let bytes = source_bytes(source)?;
-    let reader = ImageReader::new(Cursor::new(&bytes))
+fn decode_source(
+    source: &Source,
+    manifold: &Manifold,
+    max_alloc: u64,
+) -> Result<DynamicImage, String> {
+    let bytes = source_bytes(source, manifold)?;
+    decode_bytes(&bytes, max_alloc)
+}
+
+fn metadata_for_source(
+    source: &Source,
+    manifold: &Manifold,
+    max_alloc: u64,
+) -> Result<String, String> {
+    let bytes = source_bytes(source, manifold)?;
+    let mut reader = ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
         .map_err(|e| format!("sharp: guess format: {e}"))?;
+    reader.limits(image_limits(max_alloc));
     let format = reader.format();
     let decoder = reader
         .into_decoder()
@@ -619,9 +712,9 @@ fn format_label(f: ImageFormat) -> &'static str {
 
 // ----- ops ---------------------------------------------------------------
 
-fn apply_op(img: DynamicImage, op: &Op) -> Result<DynamicImage, String> {
+fn apply_op(img: DynamicImage, op: &Op, max_alloc: u64) -> Result<DynamicImage, String> {
     match op {
-        Op::Resize(opts) => apply_resize(img, opts),
+        Op::Resize(opts) => apply_resize(img, opts, max_alloc),
         Op::Rotate(deg) => Ok(apply_rotate(img, *deg)),
         Op::Grayscale => Ok(DynamicImage::ImageLuma8(img.to_luma8())),
         Op::Flip => Ok(img.flipv()),
@@ -655,7 +748,7 @@ fn apply_op(img: DynamicImage, op: &Op) -> Result<DynamicImage, String> {
         } => Ok(apply_sharpen(img, *sigma, *flat, *jagged)),
         Op::Normalize => Ok(apply_normalize(img)),
         Op::Threshold { level, grayscale } => Ok(apply_threshold(img, *level, *grayscale)),
-        Op::Composite(layers) => apply_composite(img, layers),
+        Op::Composite(layers) => apply_composite(img, layers, max_alloc),
     }
 }
 
@@ -830,11 +923,15 @@ fn apply_threshold(img: DynamicImage, level: u8, grayscale: bool) -> DynamicImag
 }
 
 /// Alpha-blend each layer over the base image at its (left, top)
-/// origin. Layers are decoded from their bytes via `image::load_from_memory`.
-fn apply_composite(base: DynamicImage, layers: &[CompositeLayer]) -> Result<DynamicImage, String> {
+/// origin. Layers are decoded under the same `image::Limits`.
+fn apply_composite(
+    base: DynamicImage,
+    layers: &[CompositeLayer],
+    max_alloc: u64,
+) -> Result<DynamicImage, String> {
     let mut out = base.to_rgba8();
     for (i, layer) in layers.iter().enumerate() {
-        let layer_img = image::load_from_memory(&layer.bytes)
+        let layer_img = decode_bytes(&layer.bytes, max_alloc)
             .map_err(|e| format!("sharp.composite: layer {i} decode: {e}"))?
             .to_rgba8();
         let (out_w, out_h) = out.dimensions();
@@ -875,7 +972,11 @@ fn apply_rotate(img: DynamicImage, degrees: i32) -> DynamicImage {
     }
 }
 
-fn apply_resize(img: DynamicImage, opts: &ResizeOpts) -> Result<DynamicImage, String> {
+fn apply_resize(
+    img: DynamicImage,
+    opts: &ResizeOpts,
+    max_alloc: u64,
+) -> Result<DynamicImage, String> {
     let (orig_w, orig_h) = img.dimensions();
     if orig_w == 0 || orig_h == 0 {
         return Err("sharp.resize: source has zero dimensions".into());
@@ -893,6 +994,20 @@ fn apply_resize(img: DynamicImage, opts: &ResizeOpts) -> Result<DynamicImage, St
         }
         _ => (target_w, target_h, None),
     };
+
+    if resize_w > MAX_IMAGE_DIM || resize_h > MAX_IMAGE_DIM {
+        return Err(format!(
+            "sharp.resize: dimensions {resize_w}x{resize_h} exceed maximum ({MAX_IMAGE_DIM})"
+        ));
+    }
+    let estimated_bytes = (resize_w as u64)
+        .saturating_mul(resize_h as u64)
+        .saturating_mul(4);
+    if estimated_bytes > max_alloc {
+        return Err(format!(
+            "sharp.resize: output allocation {estimated_bytes} bytes exceeds limit ({max_alloc})"
+        ));
+    }
 
     let alg = match opts.kernel {
         ResizeKernel::Nearest => ResizeAlg::Nearest,
@@ -1080,9 +1195,9 @@ mod tests {
             ops,
             output,
         };
-        let mut img = decode_source(&p.source)?;
+        let mut img = decode_source(&p.source, &Manifold::sealed(), DEFAULT_MAX_ALLOC)?;
         for op in &p.ops {
-            img = apply_op(img, op)?;
+            img = apply_op(img, op, DEFAULT_MAX_ALLOC)?;
         }
         encode_output(&img, &p.output)
     }
@@ -1092,7 +1207,12 @@ mod tests {
     #[test]
     fn decodes_png_rgb_round_trip() {
         let bytes = fixture_png_rgb();
-        let img = decode_source(&Source::Buffer(bytes)).expect("decode");
+        let img = decode_source(
+            &Source::Buffer(bytes),
+            &Manifold::sealed(),
+            DEFAULT_MAX_ALLOC,
+        )
+        .expect("decode");
         assert_eq!(img.dimensions(), (32, 24));
     }
 
@@ -1396,7 +1516,7 @@ mod tests {
             ops: vec![],
             output: Output::Jpeg { quality: 80 },
         };
-        let img = decode_source(&p.source).expect("decode");
+        let img = decode_source(&p.source, &Manifold::sealed(), DEFAULT_MAX_ALLOC).expect("decode");
         let bytes = encode_output(&img, &p.output).expect("encode");
         assert_eq!(&bytes[..3], b"\xff\xd8\xff");
         let decoded = image::load_from_memory(&bytes).expect("decode jpeg");

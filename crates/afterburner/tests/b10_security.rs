@@ -101,7 +101,14 @@ fn worker_inherits_sandbox_no_fs() {
     let out = Command::new(BURN)
         .env("BURN_QUIET", "1")
         .env("BURN_SHARDS", "2")
-        .args(["--sandbox", "--allow-fs", &dir_str, "-e", &parent])
+        .args([
+            "--sandbox",
+            "--allow-worker",
+            "--allow-fs",
+            &dir_str,
+            "-e",
+            &parent,
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -255,6 +262,7 @@ fn path_outside_fs_allowlist_rejected() {
         .env("BURN_SHARDS", "2")
         .args([
             "--sandbox",
+            "--allow-worker",
             "--allow-fs",
             &safe_dir.path().to_string_lossy(),
             "-e",
@@ -273,6 +281,104 @@ fn path_outside_fs_allowlist_rejected() {
     assert!(
         !stdout.contains("SHOULD_NEVER_RUN"),
         "child ran despite path rejection - SECURITY REGRESSION\nstdout:\n{stdout}"
+    );
+}
+
+/// Under `--sandbox --allow-fs <dir>` WITHOUT `--allow-worker` /
+/// `--allow-child-process`, spawning a worker must be denied even for a
+/// script inside the FS allow-list.
+#[test]
+#[serial]
+fn sandbox_without_allow_worker_rejects_worker_spawn() {
+    let dir = TempDir::new().expect("tempdir");
+    let child_js = write_temp(&dir, "child.js", "console.log('SHOULD_NEVER_RUN');");
+
+    let parent = format!(
+        r#"
+            const {{ Worker }} = require('worker_threads');
+            try {{
+                const w = new Worker({path});
+                console.error('UNEXPECTED_SPAWN');
+                process.exit(1);
+            }} catch (e) {{
+                const msg = String(e && e.message || e);
+                if (/worker|child_process|permission denied/i.test(msg)) {{
+                    console.log('WORKER_DENIED');
+                    process.exit(0);
+                }}
+                console.error('wrong error:', msg);
+                process.exit(2);
+            }}
+        "#,
+        path = js_str(child_js.to_str().unwrap())
+    );
+
+    let out = Command::new(BURN)
+        .env("BURN_QUIET", "1")
+        .env("BURN_SHARDS", "2")
+        .args([
+            "--sandbox",
+            "--allow-fs",
+            &dir.path().to_string_lossy(),
+            "-e",
+            &parent,
+        ])
+        .output()
+        .expect("spawn burn");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stdout.contains("WORKER_DENIED"),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("SHOULD_NEVER_RUN"),
+        "child ran despite missing --allow-worker - SECURITY REGRESSION\nstdout:\n{stdout}"
+    );
+}
+
+/// Under `--sandbox --allow-worker`, `worker_threads` is allowed, but
+/// `child_process.execSync` MUST remain denied (`worker` and `child_process`
+/// are separate capability axes).
+#[test]
+#[serial]
+fn allow_worker_does_not_enable_child_process_exec_sync() {
+    let parent = r#"
+        const cp = require('child_process');
+        try {
+            cp.execSync('echo PWNED');
+            console.error('LEAK: child_process.execSync succeeded under --allow-worker');
+            process.exit(1);
+        } catch (e) {
+            const msg = String(e && e.message || e);
+            if (/permission denied|child_process/i.test(msg)) {
+                console.log('CHILD_PROCESS_DENIED');
+                process.exit(0);
+            }
+            console.error('wrong error:', msg);
+            process.exit(2);
+        }
+    "#;
+
+    let out = Command::new(BURN)
+        .env("BURN_QUIET", "1")
+        .env("BURN_SHARDS", "2")
+        .args(["--sandbox", "--allow-worker", "-e", parent])
+        .output()
+        .expect("spawn burn");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stdout.contains("CHILD_PROCESS_DENIED"),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("PWNED"),
+        "execSync ran despite --allow-worker only - SECURITY REGRESSION\nstdout:\n{stdout}"
     );
 }
 
@@ -372,4 +478,78 @@ fn codec_open_fs_only_does_not_widen_to_open_manifold() {
             "unexpected widening flag: {a}"
         );
     }
+}
+
+/// `FsAccess::ReadOnly` must NEVER widen into `--allow-fs` (which CLI
+/// translates to `ReadWrite`). Narrowing to `--sandbox` only is safe.
+#[test]
+fn codec_readonly_fs_does_not_widen_to_readwrite() {
+    let mut m = Manifold::sealed();
+    m.fs = FsAccess::ReadOnly(vec![PathBuf::from("/srv/ro")]);
+    let args = manifold_to_cli_args(&m);
+    assert!(args.contains(&"--sandbox".to_string()), "{args:?}");
+    for a in &args {
+        assert!(
+            !a.starts_with("--allow-fs"),
+            "ReadOnly fs must not widen to --allow-fs: {args:?}"
+        );
+    }
+}
+
+/// `NetAccess::OutboundHttp` must NEVER widen into `--allow-net` (which CLI
+/// translates to `OutboundFull`, permitting raw TCP/TLS).
+#[test]
+fn codec_outbound_http_does_not_widen_to_outbound_full() {
+    let mut m = Manifold::sealed();
+    m.net = NetAccess::OutboundHttp(Some(vec!["api.example.com".into()]));
+    let args = manifold_to_cli_args(&m);
+    assert!(args.contains(&"--sandbox".to_string()), "{args:?}");
+    for a in &args {
+        assert!(
+            !a.starts_with("--allow-net"),
+            "OutboundHttp must not widen to --allow-net: {args:?}"
+        );
+    }
+}
+
+/// An empty `OutboundFull(Some(vec![]))` allow-list must NEVER widen into `*`.
+#[test]
+fn codec_empty_net_allowlist_does_not_widen_to_wildcard() {
+    let mut m = Manifold::sealed();
+    m.net = NetAccess::OutboundFull(Some(Vec::new()));
+    let args = manifold_to_cli_args(&m);
+    assert!(args.contains(&"--sandbox".to_string()), "{args:?}");
+    for a in &args {
+        assert!(
+            !a.starts_with("--allow-net"),
+            "empty allow-list must not widen to --allow-net=*: {args:?}"
+        );
+    }
+}
+
+/// `worker` and `child_process` encode as independent CLI flags and never widen
+/// into each other.
+#[test]
+fn codec_worker_and_child_process_are_independent() {
+    let mut m = Manifold::sealed();
+    m.worker = true;
+    let args = manifold_to_cli_args(&m);
+    assert!(args.contains(&"--sandbox".to_string()), "{args:?}");
+    assert!(args.contains(&"--allow-worker".to_string()), "{args:?}");
+    assert!(
+        !args.contains(&"--allow-child-process".to_string()),
+        "worker grant must not emit --allow-child-process: {args:?}"
+    );
+
+    let mut cp_only = Manifold::sealed();
+    cp_only.child_process = true;
+    let cp_args = manifold_to_cli_args(&cp_only);
+    assert!(
+        cp_args.contains(&"--allow-child-process".to_string()),
+        "{cp_args:?}"
+    );
+    assert!(
+        !cp_args.contains(&"--allow-worker".to_string()),
+        "child_process grant must not emit --allow-worker: {cp_args:?}"
+    );
 }

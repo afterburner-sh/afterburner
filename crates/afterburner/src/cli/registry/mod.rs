@@ -422,45 +422,7 @@ fn prompt_package_mode() -> Result<PackageMode> {
 /// No-op without the `ts` feature (TS sources would already have been
 /// rejected at unpack-time by readers that can't transpile).
 pub(super) fn transpile_ts_sources(local: &mut pkg::LocalPackage) -> Result<()> {
-    #[cfg(feature = "ts")]
-    {
-        use std::collections::BTreeMap;
-        let is_ts = |p: &str| {
-            let l = p.to_ascii_lowercase();
-            l.ends_with(".ts") || l.ends_with(".mts") || l.ends_with(".cts")
-        };
-        if !local.sources.keys().any(|k| is_ts(k)) {
-            return Ok(());
-        }
-        let mut out: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        for (path, bytes) in std::mem::take(&mut local.sources) {
-            if is_ts(&path) {
-                let src = std::str::from_utf8(&bytes)
-                    .with_context(|| format!("{path}: TypeScript source is not UTF-8"))?;
-                let js = crate::ts::transpile(src, std::path::Path::new(&path))
-                    .map_err(|e| anyhow::anyhow!("transpiling {path}: {e}"))?;
-                let js_path = format!(
-                    "{}.js",
-                    path.rsplit_once('.').map(|(s, _)| s).unwrap_or(&path)
-                );
-                out.insert(js_path, js.into_bytes());
-            } else {
-                out.insert(path, bytes);
-            }
-        }
-        local.sources = out;
-        // Rewrite the entry to its transpiled `.js` form.
-        if is_ts(&local.manifest.package.entry) {
-            let e = &local.manifest.package.entry;
-            local.manifest.package.entry =
-                format!("{}.js", e.rsplit_once('.').map(|(s, _)| s).unwrap_or(e));
-        }
-    }
-    #[cfg(not(feature = "ts"))]
-    {
-        let _ = local;
-    }
-    Ok(())
+    crate::compile::transpile_ts_sources(local)
 }
 
 pub fn publish(
@@ -1442,19 +1404,11 @@ fn forwarded_flags(cli: &Cli) -> Vec<String> {
 }
 
 pub(super) fn coord_str(p: &pkg::LocalPackage) -> String {
-    format!(
-        "{}/{}@{}",
-        p.manifest.package.namespace, p.manifest.package.name, p.manifest.package.version
-    )
+    crate::compile::coord_str(p)
 }
 
 pub(super) fn print_digest(size: u64, digest_hex: &str) {
-    println!(
-        "  {} {}  {}",
-        style::muted("digest"),
-        style::value(&format!("sha256:{digest_hex}")),
-        style::muted(&format!("({size} bytes)"))
-    );
+    crate::compile::print_digest(size, digest_hex)
 }
 
 fn field(label: &str, val: &str) {

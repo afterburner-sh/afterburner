@@ -18,7 +18,7 @@
 //! * `WasmCombustor::new` pre-compiles the plugin module once and, unless
 //!   [`WasmConfig::spawn_epoch_ticker`] opts out, starts the shared epoch
 //!   ticker. An embedder that opts out drives the wall-clock deadline
-//!   itself via `engine().increment_epoch()` on its own scheduler.
+//!   itself via `increment_epoch()` on its own scheduler.
 //! * `ignite(source)` hashes the source and stashes it in-memory - no
 //!   compilation. `ScriptId` is content-addressed so identical sources
 //!   hash identically across backends (`Adaptive` relies on that).
@@ -30,6 +30,7 @@ use crate::chamber::{self, drain_stdout, format_trap_with_stderr};
 use crate::host::{HostState, InputFormat};
 use crate::host_imports;
 use crate::nozzle::parse_output;
+use crate::pool_reset::{FullResetReason, PoolReset};
 use afterburner_core::governance::{ThreadGovernance, spawn_governed};
 use afterburner_core::ledger::{LedgerClass, MemoryLedger};
 use afterburner_core::log::Level;
@@ -74,7 +75,8 @@ const PLUGIN_BYTES: &[u8] = include_bytes!("../plugin/afterburner_plugin.wasm");
 // Memory budget: pre-reserves `MAX_LINEAR_MEMORY_BYTES * POOL_TOTAL_MEMORIES`
 // of *virtual* address space (~32 GiB at the defaults). Resident memory
 // only grows on first touch via CoW; idle slots reclaim back to
-// `LINEAR_MEMORY_KEEP_RESIDENT` of RSS.
+// the pool's keep-resident size of RSS (see `pool_reset`: 1 MiB, or up to
+// 8 MiB of dirtied pages when the dirty-page reset passes its self-test).
 
 /// Per-instance linear-memory ceiling enforced by the pool. Each thrust's
 /// `FuelGauge::memory_bytes` (via `ResourceLimiter`) is the per-call
@@ -126,15 +128,7 @@ fn max_linear_memory_bytes() -> usize {
 /// known, fixed concurrency ceiling (a bounded worker pool, for
 /// instance) should size this to that ceiling via
 /// `WasmConfig::pool_total_instances` instead of the generic default.
-const POOL_TOTAL_MEMORIES: u32 = 128;
-
-/// Resident bytes kept warm per freed pool slot - CoW reset back to this
-/// after a Store drops, so re-instantiation skips the page-zeroing cost
-/// for the first 1 MiB. Plan §9.
-const LINEAR_MEMORY_KEEP_RESIDENT: usize = 1024 * 1024;
-
-/// Resident bytes kept warm per freed table slot.
-const TABLE_KEEP_RESIDENT: usize = 1024 * 1024;
+pub(crate) const POOL_TOTAL_MEMORIES: u32 = 128;
 
 /// Table element ceiling - the Javy plugin uses a single funcref table.
 /// 65 536 is the Wasm spec maximum and matches what the plugin requests.
@@ -201,16 +195,17 @@ pub struct WasmConfig {
     /// spawn entirely - `WasmCombustor::new` then owns zero threads on
     /// this axis.
     ///
-    /// An embedder that opts out is responsible for calling
-    /// `engine().increment_epoch()` periodically itself (from whatever
+    /// An embedder that opts out should call
+    /// [`WasmCombustor::increment_epoch`] periodically itself (from whatever
     /// scheduler it already runs - a timer task on an existing async
-    /// runtime, for instance), or every `Store`'s epoch deadline
-    /// (`FuelGauge::timeout_ms`) never fires and only the fuel bound
-    /// remains. [`WasmCombustor::engine`] returns a `Clone`-able handle
-    /// for exactly this purpose; `Engine::increment_epoch(&self)` takes
-    /// a shared reference, so no synchronization is needed to drive it
-    /// from another thread. With no ticker of ours there is no backlog to
-    /// add: a timeout counts exactly the ticks the embedder issues.
+    /// runtime, for instance), or no `FuelGauge::timeout_ms` deadline ever
+    /// fires. Ticking [`WasmCombustor::engine`] alone still bounds JS and
+    /// precompiled modules, but nested `WebAssembly.*` wall-clock timeouts
+    /// need `increment_epoch`. A nested call that carries a fuel budget is
+    /// bounded by fuel even when nothing ticks. `increment_epoch` takes a
+    /// shared reference, so no synchronization is needed to drive it from
+    /// another thread. With no ticker of ours there is no backlog to add: a
+    /// timeout counts exactly the ticks the embedder issues.
     pub spawn_epoch_ticker: Option<bool>,
     /// `None` (default) keeps today's hard-coded pool size
     /// (`POOL_TOTAL_MEMORIES`, 128). `Some(n)` sizes the pooling
@@ -314,8 +309,9 @@ pub struct ResidentBreakdown {
     /// Sum of every currently-registered dynamically-linked module's
     /// original byte length.
     pub dyn_modules: usize,
-    /// The pooling allocator's keep-resident floor:
-    /// `pool_total_instances * (LINEAR_MEMORY_KEEP_RESIDENT + TABLE_KEEP_RESIDENT)`.
+    /// The pooling allocator's per-instance keep-resident cap times
+    /// `pool_total_instances`: 2 MiB per instance, or 9 MiB when the
+    /// dirty-page reset is active (see [`WasmCombustor::pool_reset`]).
     pub pool_keep_resident: usize,
 }
 
@@ -343,7 +339,17 @@ const DYN_PLUGIN_NS: &str = "afterburner-plugin-v1";
 const DYN_TARGET: &str = "wasm32-wasip1-dyn";
 
 pub struct WasmCombustor {
+    /// The one runtime engine (pooling allocation, wasmtime 51's safe
+    /// `enable_licm = false` default): runs the built-in plugin and every
+    /// user module, precompiled or dynamically linked. Only the plugin is
+    /// compiled with LICM on, by a short-lived compile-only engine whose
+    /// output is deserialized here (see `build_plugin_module`).
     engine: Engine,
+    /// How `engine` resets a recycled pool instance, fixed when it was built.
+    pool_reset: PoolReset,
+    /// Separate engines for nested `WebAssembly.*` modules loaded inside a
+    /// script (see [`NestedEngines`]).
+    nested: NestedEngines,
     /// Source store keyed by SHA-256 of the user-facing source. `ignite`
     /// hashes and stashes so `thrust` can locate the original on a
     /// `ScriptNotFound` retry path. The hot path reads from
@@ -424,8 +430,9 @@ pub struct WasmCombustor {
 
 impl WasmCombustor {
     pub fn new(config: WasmConfig) -> Result<Self> {
-        let engine = build_engine(&config)?;
-        let plugin_module = build_plugin_module(&engine)?;
+        let (engine, pool_reset) = build_engine(&config)?;
+        let nested = build_nested_engines(&config)?;
+        let plugin_module = build_plugin_module(&engine, &config)?.0;
 
         // Build the linker once with every host import resolved, then
         // pre-instantiate so the per-call path is just `Store::new` +
@@ -444,7 +451,11 @@ impl WasmCombustor {
             .unwrap_or(true)
             .then(|| Arc::new(chamber::EpochClock::new(std::time::Instant::now())));
         let ticker = if let Some(clock) = epoch_clock.clone() {
-            let engine_for_ticker = engine.clone();
+            let engines_for_ticker = [
+                engine.clone(),
+                nested.unmetered.clone(),
+                nested.metered.clone(),
+            ];
             let shutdown = ticker_shutdown.clone();
             let ticker_name = config
                 .ticker_governance
@@ -453,7 +464,7 @@ impl WasmCombustor {
                 ticker_name,
                 config.ticker_governance.clone(),
                 move || {
-                    chamber::run_epoch_ticker(&engine_for_ticker, clock, || {
+                    chamber::run_epoch_ticker(&engines_for_ticker, clock, || {
                         !shutdown.load(Ordering::Acquire)
                     })
                 },
@@ -469,6 +480,8 @@ impl WasmCombustor {
 
         Ok(Self {
             engine,
+            pool_reset,
+            nested,
             source_store: HopscotchMap::new(),
             bytecode_cache: HopscotchMap::new(),
             sealed_cache: HopscotchMap::new(),
@@ -516,6 +529,12 @@ impl WasmCombustor {
         total.fetch_sub(bytes, Ordering::AcqRel);
     }
 
+    /// The reset mode of this combustor's engine. Log it or export it to see
+    /// whether recycled instances are reset by dirty pages and, if not, why.
+    pub fn pool_reset(&self) -> &PoolReset {
+        &self.pool_reset
+    }
+
     /// Measure this combustor's resident-byte breakdown right now. Not
     /// free - the plugin module is re-serialized on every call - so
     /// this is for occasional verification / true-up, never a hot path.
@@ -532,7 +551,7 @@ impl WasmCombustor {
             sealed_modules: self.sealed_modules_bytes.load(Ordering::Acquire),
             dyn_modules: self.dyn_modules_bytes.load(Ordering::Acquire),
             pool_keep_resident: self.pool_total_instances as usize
-                * (LINEAR_MEMORY_KEEP_RESIDENT + TABLE_KEEP_RESIDENT),
+                * self.pool_reset.keep_resident_per_instance(),
         }
     }
 
@@ -580,8 +599,13 @@ impl WasmCombustor {
             self.state_store.clone(),
             None,
         );
-        let mut store =
-            chamber::prepare_store(&self.engine, self.epoch_clock.as_deref(), state, &limits)?;
+        let mut store = chamber::prepare_store(
+            &self.engine,
+            &self.nested,
+            self.epoch_clock.as_ref(),
+            state,
+            &limits,
+        )?;
         chamber::instantiate_and_start(&mut store, &self.instance_pre)?.map_err(|trap| {
             let stderr = format_trap_with_stderr(&format!("compile: {trap}"), &mut store);
             AfterburnerError::CompileFailed(stderr)
@@ -931,7 +955,8 @@ impl WasmCombustor {
 
         let mut store = chamber::fire(
             &self.engine,
-            self.epoch_clock.as_deref(),
+            &self.nested,
+            self.epoch_clock.as_ref(),
             &sealed.instance_pre,
             state,
             limits,
@@ -980,8 +1005,13 @@ impl WasmCombustor {
             self.host_context.clone(),
         );
 
-        let mut store =
-            chamber::prepare_store(&self.engine, self.epoch_clock.as_deref(), state, limits)?;
+        let mut store = chamber::prepare_store(
+            &self.engine,
+            &self.nested,
+            self.epoch_clock.as_ref(),
+            state,
+            limits,
+        )?;
 
         // Instance 1: the shared plugin. Its `afterburner:host` imports were
         // resolved at `WasmCombustor::new` and are part of `self.instance_pre`.
@@ -1015,7 +1045,10 @@ impl WasmCombustor {
         }
 
         if let Err(trap) = call_result {
-            if let Some(exit) = trap.downcast_ref::<I32Exit>() {
+            if let Some(denied) = crate::host_imports::find_process_exit_denied(&trap) {
+                ab_event!(Level::Warn, "wasm.dyn_thrust.exit_denied", "code" => denied.0);
+                return Err(AfterburnerError::PermissionDenied(denied.to_string()));
+            } else if let Some(exit) = trap.downcast_ref::<I32Exit>() {
                 if exit.0 == 0 {
                     // Clean WASI proc_exit(0) - fall through to result extraction.
                 } else {
@@ -1102,8 +1135,13 @@ impl WasmCombustor {
             self.state_store.clone(),
             None,
         );
-        let mut store =
-            chamber::prepare_store(&self.engine, self.epoch_clock.as_deref(), state, &limits)?;
+        let mut store = chamber::prepare_store(
+            &self.engine,
+            &self.nested,
+            self.epoch_clock.as_ref(),
+            state,
+            &limits,
+        )?;
         chamber::instantiate_and_start(&mut store, &self.instance_pre)?.map_err(|trap| {
             let stderr = format_trap_with_stderr(&format!("compile-script: {trap}"), &mut store);
             AfterburnerError::CompileFailed(stderr)
@@ -1116,10 +1154,24 @@ impl WasmCombustor {
         })
     }
 
-    /// Shared engine - DaemonRuntime::instantiate uses this when the
-    /// CLI constructs the daemon from combustor internals.
+    /// Shared runtime engine - DaemonRuntime::instantiate uses this when the
+    /// CLI constructs the daemon from combustor internals. Ticking it alone
+    /// still bounds JS and precompiled modules, but not nested
+    /// `WebAssembly.*` code: an embedder that opted out of the ticker calls
+    /// [`Self::increment_epoch`] instead.
     pub fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    /// Advance the epoch on the runtime engine (JS and precompiled modules)
+    /// and both nested WebAssembly engines. Embedders that set
+    /// `WasmConfig::spawn_epoch_ticker = Some(false)` call this on their own
+    /// scheduler; it is the supported way to enforce a wall-clock timeout on
+    /// nested `WebAssembly.*` code.
+    pub fn increment_epoch(&self) {
+        self.engine.increment_epoch();
+        self.nested.unmetered.increment_epoch();
+        self.nested.metered.increment_epoch();
     }
 
     /// Pre-resolved plugin instance - shared between thrust + daemon.
@@ -1266,7 +1318,8 @@ impl WasmCombustor {
         // surface is consistent across the UDF paths.
         let mut store = chamber::fire(
             &self.engine,
-            self.epoch_clock.as_deref(),
+            &self.nested,
+            self.epoch_clock.as_ref(),
             &self.instance_pre,
             state,
             limits,
@@ -1389,7 +1442,8 @@ impl WasmCombustor {
         state.transpile_hook = self.transpile_hook.clone();
         let mut store = chamber::fire(
             &self.engine,
-            self.epoch_clock.as_deref(),
+            &self.nested,
+            self.epoch_clock.as_ref(),
             &self.instance_pre,
             state,
             limits,
@@ -1474,12 +1528,12 @@ impl Drop for WasmCombustor {
 ///   [`WasmConfig::pool_max_linear_memory_bytes`] (defaults:
 ///   [`POOL_TOTAL_MEMORIES`] instances, [`max_linear_memory_bytes`] each).
 ///   Slot-affine reuse means re-instantiation skips page zeroing for the
-///   first `LINEAR_MEMORY_KEEP_RESIDENT` bytes. Cross-platform.
+///   first keep-resident bytes, or for all but the dirtied pages when the
+///   dirty-page reset is active (see [`WasmCombustor::pool_reset`]).
+///   Cross-platform.
 ///
-/// Optional sub-features (memory protection keys, etc.) that are
-/// platform-specific would be runtime-probed here and silently fall
-/// back if unsupported. None are currently enabled - the defaults above
-/// already saturate commodity hardware throughput.
+/// Memory protection keys are not enabled: the defaults above already
+/// saturate commodity hardware throughput.
 ///
 /// `compile_cache_dir` (see [`WasmConfig::compile_cache_dir`]) enables
 /// wasmtime's on-disk compilation cache rooted at the given absolute
@@ -1505,7 +1559,7 @@ pub fn base_config() -> Config {
     config
 }
 
-fn build_engine(wasm_config: &WasmConfig) -> Result<Engine> {
+fn base_metered_config(wasm_config: &WasmConfig) -> Config {
     let mut config = base_config();
     config
         .consume_fuel(true)
@@ -1531,25 +1585,120 @@ fn build_engine(wasm_config: &WasmConfig) -> Result<Engine> {
         }
     }
 
-    let total_instances = wasm_config
-        .pool_total_instances
-        .unwrap_or(POOL_TOTAL_MEMORIES);
-    let max_memory_size = wasm_config
+    config
+}
+
+/// The per-instance linear-memory cap of the runtime engine's pool.
+pub(crate) fn pool_max_memory_size(wasm_config: &WasmConfig) -> usize {
+    wasm_config
         .pool_max_linear_memory_bytes
         .map(|bytes| bytes.min(WASM32_MAX_LINEAR_MEMORY_BYTES))
-        .unwrap_or_else(max_linear_memory_bytes);
+        .unwrap_or_else(max_linear_memory_bytes)
+}
+
+/// The runtime engine with `total_instances` pool slots and the given reset
+/// mode. The startup self-test builds a one-instance copy of it so it runs
+/// on the same settings as the real engine.
+pub(crate) fn build_pooled_engine(
+    wasm_config: &WasmConfig,
+    total_instances: u32,
+    reset: &PoolReset,
+) -> Result<Engine> {
+    let mut config = base_metered_config(wasm_config);
 
     let mut pool = PoolingAllocationConfig::default();
     pool.total_core_instances(total_instances);
     pool.total_memories(total_instances);
-    pool.max_memory_size(max_memory_size);
-    pool.linear_memory_keep_resident(LINEAR_MEMORY_KEEP_RESIDENT);
-    pool.table_keep_resident(TABLE_KEEP_RESIDENT);
+    pool.max_memory_size(pool_max_memory_size(wasm_config));
+    reset.apply(&mut pool);
     pool.table_elements(POOL_TABLE_ELEMENTS);
 
     config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
 
     Engine::new(&config).map_err(|e| AfterburnerError::Engine(format!("engine init: {e}")))
+}
+
+/// The runtime engine and the reset mode it runs in. The mode is the
+/// process-wide self-test result, or the full reset when a later restriction
+/// (a sandbox that blocks the page scan) stops the engine from building with it.
+fn build_engine(wasm_config: &WasmConfig) -> Result<(Engine, PoolReset)> {
+    let reset = PoolReset::resolve(
+        || build_pooled_engine(wasm_config, 1, &PoolReset::DirtyPages),
+        pool_max_memory_size(wasm_config),
+    );
+    let total_instances = wasm_config
+        .pool_total_instances
+        .unwrap_or(POOL_TOTAL_MEMORIES);
+    match build_pooled_engine(wasm_config, total_instances, reset) {
+        Ok(engine) => Ok((engine, reset.clone())),
+        Err(e) if reset.dirty_pages() => {
+            let reason = FullResetReason::Failed(e.to_string());
+            ab_event!(Level::Warn, "wasm.pool.reset", "mode" => "full", "reason" => reason.to_string());
+            let full = PoolReset::Full(reason);
+            let engine = build_pooled_engine(wasm_config, total_instances, &full)?;
+            Ok((engine, full))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Short-lived compile-only engine for the built-in plugin: the runtime
+/// engine's metered config (same tunables, so its output deserializes into
+/// the runtime engine) with LICM on, and no pooling reservation.
+fn build_plugin_compile_engine(wasm_config: &WasmConfig) -> Result<Engine> {
+    let mut config = base_metered_config(wasm_config);
+    // SAFETY & SECURITY (GHSA-pv4f-cfmc-gph7): wasmtime 50.0.4+ turns Cranelift
+    // LICM off under `consume_fuel(true)` so untrusted wasm cannot craft loop
+    // CFGs that hoist unmetered work out of untaken blocks. This engine
+    // compiles ONLY the first-party QuickJS `PLUGIN_BYTES`, where untrusted
+    // user JS runs inside the bytecode interpreter and cannot shape wasm CFGs;
+    // LICM recovers a 5-9% regression on interpreter dispatch. The runtime
+    // engine and every user module keep wasmtime's safe default.
+    unsafe {
+        config.cranelift_flag_set("enable_licm", "true");
+    }
+    Engine::new(&config)
+        .map_err(|e| AfterburnerError::Engine(format!("plugin compile engine init: {e}")))
+}
+
+/// The engines behind nested `WebAssembly.*` modules. `unmetered` runs
+/// epoch interruption only (tight loops stay near native speed); `metered`
+/// adds `consume_fuel` and serves calls that carry a `FuelGauge::fuel`
+/// budget, so that budget is exact work and holds even when nothing ticks.
+/// Both inherit `WasmConfig::parallel_compilation` and have wasm threads off.
+pub(crate) struct NestedEngines {
+    pub(crate) unmetered: Engine,
+    pub(crate) metered: Engine,
+}
+
+impl NestedEngines {
+    /// The engine for a call with (`true`) or without a fuel budget, and
+    /// whether that engine is metered.
+    pub(crate) fn for_fuel(&self, fuel_bounded: bool) -> (&Engine, bool) {
+        if fuel_bounded {
+            (&self.metered, true)
+        } else {
+            (&self.unmetered, false)
+        }
+    }
+}
+
+fn build_nested_engines(wasm_config: &WasmConfig) -> Result<NestedEngines> {
+    let build = |metered: bool| {
+        let mut config = base_config();
+        config
+            .epoch_interruption(true)
+            .consume_fuel(metered)
+            .cranelift_opt_level(OptLevel::Speed)
+            .parallel_compilation(wasm_config.parallel_compilation.unwrap_or(true))
+            .wasm_threads(false);
+        Engine::new(&config)
+            .map_err(|e| AfterburnerError::Engine(format!("nested engine init: {e}")))
+    };
+    Ok(NestedEngines {
+        unmetered: build(false)?,
+        metered: build(true)?,
+    })
 }
 
 /// Cranelift-compiling the 8.5 MiB plugin module from scratch costs
@@ -1578,7 +1727,10 @@ fn build_engine(wasm_config: &WasmConfig) -> Result<Engine> {
 /// blob and returns a clean `Err` for any version / config mismatch or
 /// corruption, so a bad cache entry falls back to a cold compile rather
 /// than misbehaving.
-fn build_plugin_module(engine: &Engine) -> Result<Module> {
+///
+/// Returns the module and whether it carries the LICM-compiled plugin
+/// (false only on the fallback after a deserialize mismatch).
+fn build_plugin_module(engine: &Engine, wasm_config: &WasmConfig) -> Result<(Module, bool)> {
     let cache_path = plugin_cwasm_cache_path(engine);
 
     // Fast path: a previously-written cache entry. Read the whole file
@@ -1587,13 +1739,14 @@ fn build_plugin_module(engine: &Engine) -> Result<Module> {
     if let Some(path) = &cache_path
         && let Ok(bytes) = std::fs::read(path)
     {
-        // Safety: the bytes were produced by `Module::serialize` from a
-        // wasmtime build of this same `burn` binary. `deserialize`
+        // Safety: the file lives in a private 0700 per-uid directory and
+        // was written by a build with this plugin and this runtime engine
+        // configuration (both are in its name). `deserialize`
         // additionally validates the embedded compatibility header and
         // returns `Err` (never UB) for any mismatch or corruption, so a
         // stale or partial file degrades to the cold-compile path below.
         match unsafe { Module::deserialize(engine, &bytes) } {
-            Ok(module) => return Ok(module),
+            Ok(module) => return Ok((module, true)),
             Err(e) => ab_event!(
                 Level::Debug,
                 "wasm.plugin.cwasm_cache_miss",
@@ -1603,17 +1756,33 @@ fn build_plugin_module(engine: &Engine) -> Result<Module> {
         }
     }
 
-    // Cold path: cranelift-compile the plugin, then best-effort publish
-    // the native artifact for sibling / future processes (typically the
-    // cluster workers this parent is about to fork).
-    let module = Module::new(engine, PLUGIN_BYTES)
+    // Cold path: compile with LICM on a throwaway engine and load the
+    // result into the runtime engine (wasmtime treats `enable_licm` as
+    // compatible). Only an artifact the runtime engine accepted is published
+    // (best-effort) for sibling / future processes, typically the cluster
+    // workers this parent is about to fork.
+    let serialized = build_plugin_compile_engine(wasm_config)?
+        .precompile_module(PLUGIN_BYTES)
         .map_err(|e| AfterburnerError::Engine(format!("plugin module: {e}")))?;
-    if let Some(path) = &cache_path
-        && let Ok(serialized) = module.serialize()
-    {
-        publish_cwasm_cache(path, &serialized);
+    // Safety: `serialized` was just produced in-process by `precompile_module`.
+    match unsafe { Module::deserialize(engine, &serialized) } {
+        Ok(module) => {
+            if let Some(path) = &cache_path {
+                publish_cwasm_cache(path, &serialized);
+            }
+            Ok((module, true))
+        }
+        Err(e) => {
+            ab_event!(
+                Level::Warn,
+                "wasm.plugin.licm_unavailable",
+                "error" => e.to_string(),
+            );
+            Module::new(engine, PLUGIN_BYTES)
+                .map(|module| (module, false))
+                .map_err(|e| AfterburnerError::Engine(format!("plugin module: {e}")))
+        }
     }
-    Ok(module)
 }
 
 /// Content-addressed path for the cached native plugin module, or
@@ -1632,7 +1801,8 @@ fn build_plugin_module(engine: &Engine) -> Result<Module> {
 /// the cache) and `Engine::precompile_compatibility_hash` (so any change
 /// to the engine `Config` or wasmtime version relocates it too), making
 /// every entry self-validating by name; an incompatible entry is never
-/// even read.
+/// even read. The `-licm` tag keeps the LICM-compiled artifact apart from
+/// any file an older build wrote under the same runtime-engine hash.
 fn plugin_cwasm_cache_path(engine: &Engine) -> Option<std::path::PathBuf> {
     let dir = private_cache_dir()?;
     let plugin_hash = sha256(PLUGIN_BYTES);
@@ -1640,7 +1810,7 @@ fn plugin_cwasm_cache_path(engine: &Engine) -> Option<std::path::PathBuf> {
     // 16 hex chars of plugin hash + the engine compat token keep the
     // name short while staying collision-free in practice.
     let name = format!(
-        "plugin-{}-{:016x}.cwasm",
+        "plugin-{}-{:016x}-licm.cwasm",
         hex8(&plugin_hash),
         fold_compat_hash(compat),
     );
@@ -1947,8 +2117,13 @@ impl Combustor for WasmCombustor {
             self.host_context.clone(),
         );
         state.transpile_hook = self.transpile_hook.clone();
-        let mut store =
-            chamber::prepare_store(&self.engine, self.epoch_clock.as_deref(), state, limits)?;
+        let mut store = chamber::prepare_store(
+            &self.engine,
+            &self.nested,
+            self.epoch_clock.as_ref(),
+            state,
+            limits,
+        )?;
         // Script mode keeps its own trap contract (proc_exit(N) is an
         // exit code, not an error), so it maps the raw `_start` result
         // itself instead of going through `chamber::fire`.
@@ -2032,8 +2207,13 @@ impl Combustor for WasmCombustor {
             Some(bridged),
         );
         state.transpile_hook = self.transpile_hook.clone();
-        let mut store =
-            chamber::prepare_store(&self.engine, self.epoch_clock.as_deref(), state, limits)?;
+        let mut store = chamber::prepare_store(
+            &self.engine,
+            &self.nested,
+            self.epoch_clock.as_ref(),
+            state,
+            limits,
+        )?;
         let call_result = chamber::instantiate_and_start(&mut store, &self.instance_pre)?;
 
         if store.data().output_overflowed() {
@@ -2103,6 +2283,10 @@ fn finish_script_run(
     let Err(trap) = call_result else {
         return Ok((stdout, stderr, 0));
     };
+    if let Some(denied) = crate::host_imports::find_process_exit_denied(&trap) {
+        ab_event!(Level::Warn, "wasm.script.exit_denied", "code" => denied.0);
+        return Err(AfterburnerError::PermissionDenied(denied.to_string()));
+    }
     if let Some(exit) = trap.downcast_ref::<I32Exit>() {
         // `process.exit(N)` path: preserve N. I32Exit(0) is a clean WASI exit.
         ab_event!(Level::Info, "wasm.script.proc_exit", "code" => exit.0);
@@ -2779,6 +2963,148 @@ mod tests {
         assert!(matches!(err, AfterburnerError::ScriptNotFound));
     }
 
+    #[test]
+    fn precompiled_modules_use_the_runtime_engine() {
+        let c = make_combustor();
+        let sealed_id = c
+            .register_precompiled(SERIALIZE_ROUNDTRIP_WAT.as_bytes(), "wasm32-wasip1")
+            .unwrap();
+        let sealed_mod = c.sealed_cache.get(&sealed_id.hash).unwrap();
+        assert!(Engine::same(
+            sealed_mod.instance_pre.module().engine(),
+            c.engine()
+        ));
+        let dyn_id = c
+            .register_precompiled(SERIALIZE_ROUNDTRIP_WAT.as_bytes(), DYN_TARGET)
+            .unwrap();
+        let dyn_mod = c.dyn_cache.get(&dyn_id.hash).unwrap();
+        assert!(Engine::same(dyn_mod.module.engine(), c.engine()));
+    }
+
+    #[test]
+    fn plugin_is_precompiled_with_licm_and_loads_into_the_runtime_engine() {
+        let cfg = WasmConfig::default();
+        let runtime = build_engine(&cfg).unwrap().0;
+        let compile = build_plugin_compile_engine(&cfg).unwrap();
+        assert_ne!(
+            fold_compat_hash(runtime.precompile_compatibility_hash()),
+            fold_compat_hash(compile.precompile_compatibility_hash()),
+            "enable_licm must be set on the compile engine only"
+        );
+
+        let bytes = compile
+            .precompile_module(br#"(module (func (export "f") (result i32) (i32.const 7)))"#)
+            .unwrap();
+        // Safety: bytes were just produced by `precompile_module`.
+        let module = unsafe { Module::deserialize(&runtime, &bytes) }.unwrap();
+        let mut store = wasmtime::Store::new(&runtime, ());
+        store.set_fuel(1_000_000).unwrap();
+        store.set_epoch_deadline(1_000);
+        let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+        let f = instance.get_typed_func::<(), i32>(&mut store, "f").unwrap();
+        assert_eq!(f.call(&mut store, ()).unwrap(), 7);
+
+        let (_, licm) = build_plugin_module(&runtime, &cfg).unwrap();
+        assert!(licm, "plugin build fell back to the non-LICM compile");
+    }
+
+    #[test]
+    fn engine_only_ticks_bound_precompiled_timeouts() {
+        let c = WasmCombustor::new(WasmConfig {
+            spawn_epoch_ticker: Some(false),
+            ..WasmConfig::default()
+        })
+        .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let ticker = {
+            let engine = c.engine().clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    engine.increment_epoch();
+                }
+            })
+        };
+        let id = c
+            .register_precompiled(
+                br#"(module (memory (export "memory") 1) (func (export "_start") (loop (br 0))))"#,
+                "wasm32-wasip1",
+            )
+            .unwrap();
+        let gauge = FuelGauge {
+            fuel: Some(u64::MAX / 4),
+            timeout_ms: Some(300),
+            ..FuelGauge::unlimited()
+        };
+        let started = std::time::Instant::now();
+        let res = c.thrust(&id, &json!({}), &gauge);
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        ticker.join().unwrap();
+        assert!(
+            matches!(res, Err(AfterburnerError::Timeout)),
+            "expected Timeout, got {res:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "took {elapsed:?}"
+        );
+    }
+
+    /// With `spawn_epoch_ticker = Some(false)`, one `increment_epoch()` call
+    /// must advance the epoch on the runtime engine and both nested engines.
+    #[test]
+    fn increment_epoch_ticks_every_engine() {
+        let c = WasmCombustor::new(WasmConfig {
+            spawn_epoch_ticker: Some(false),
+            ..WasmConfig::default()
+        })
+        .unwrap();
+
+        let probe_wat = r#"(module (func (export "f") (result i32) (i32.const 7)))"#;
+        let engines: [(&str, &Engine, bool); 3] = [
+            ("engine", c.engine(), true),
+            ("nested unmetered", &c.nested.unmetered, false),
+            ("nested metered", &c.nested.metered, true),
+        ];
+
+        let mut stores_and_funcs = Vec::new();
+        for (name, eng, uses_fuel) in engines {
+            let module = Module::new(eng, probe_wat).unwrap();
+            let mut store = wasmtime::Store::new(eng, ());
+            if uses_fuel {
+                store.set_fuel(1_000_000).unwrap();
+            }
+            store.set_epoch_deadline(1);
+            store.epoch_deadline_trap();
+            let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+            let func = instance.get_typed_func::<(), i32>(&mut store, "f").unwrap();
+            assert_eq!(
+                func.call(&mut store, ()).unwrap(),
+                7,
+                "{name} should run before increment_epoch()"
+            );
+            stores_and_funcs.push((name, store, func));
+        }
+
+        c.increment_epoch();
+
+        for (name, mut store, func) in stores_and_funcs {
+            let err = func
+                .call(&mut store, ())
+                .expect_err(&format!("{name} must trap after increment_epoch()"));
+            let trap = err
+                .downcast_ref::<Trap>()
+                .or_else(|| err.chain().find_map(|cause| cause.downcast_ref::<Trap>()));
+            assert_eq!(
+                trap,
+                Some(&Trap::Interrupt),
+                "{name} expected Trap::Interrupt after increment_epoch(), got {err:?}"
+            );
+        }
+    }
+
     // ── E2/E3 governance + ledger ──────────────────────────────────────
 
     #[test]
@@ -2821,7 +3147,10 @@ mod tests {
         assert_eq!(r.bytecode_cache, 0);
         assert_eq!(r.sealed_modules, 0);
         assert_eq!(r.dyn_modules, 0);
-        assert!(r.pool_keep_resident > 0);
+        assert_eq!(
+            r.pool_keep_resident,
+            POOL_TOTAL_MEMORIES as usize * c.pool_reset().keep_resident_per_instance()
+        );
     }
 
     #[test]

@@ -54,7 +54,8 @@ fn bulk_record(f: &mut Function, combined_idx: i32, tag: i32, push_val: impl Fn(
     let ma = MemArg {
         offset: 0,
         align: 2,
-        memory_index: 0,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
     };
     // head++
     f.instruction(&Instruction::I32Const(RING as i32));
@@ -88,7 +89,8 @@ fn bulk_record(f: &mut Function, combined_idx: i32, tag: i32, push_val: impl Fn(
     f.instruction(&Instruction::I32Store(MemArg {
         offset: 4,
         align: 2,
-        memory_index: 0,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
     }));
     // addr slot = G_ADDR (bulk dest)
     entry_base(f);
@@ -96,7 +98,8 @@ fn bulk_record(f: &mut Function, combined_idx: i32, tag: i32, push_val: impl Fn(
     f.instruction(&Instruction::I32Store(MemArg {
         offset: 8,
         align: 2,
-        memory_index: 0,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
     }));
 }
 
@@ -108,7 +111,8 @@ fn i64_record(f: &mut Function, combined_idx: i32) {
     let ma = MemArg {
         offset: 0,
         align: 2,
-        memory_index: 0,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
     };
     f.instruction(&Instruction::I32Const(RING as i32));
     f.instruction(&Instruction::I32Const(RING as i32));
@@ -141,14 +145,16 @@ fn i64_record(f: &mut Function, combined_idx: i32) {
     f.instruction(&Instruction::I32Store(MemArg {
         offset: 4,
         align: 2,
-        memory_index: 0,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
     }));
     entry_base(f);
     f.instruction(&Instruction::GlobalGet(G_ADDR));
     f.instruction(&Instruction::I32Store(MemArg {
         offset: 8,
         align: 2,
-        memory_index: 0,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
     }));
 }
 
@@ -246,7 +252,8 @@ impl Reencode for AddrWatch {
         let ma = MemArg {
             offset: 0,
             align: 2,
-            memory_index: 0,
+            target: wasm_encoder::MemArgTarget::Memory(0),
+            ordering: None,
         };
         while !reader.eof() {
             let op = reader.read().map_err(ReencodeError::ParseError)?;
@@ -303,14 +310,16 @@ impl Reencode for AddrWatch {
                     f.instruction(&Instruction::I32Store(MemArg {
                         offset: 4,
                         align: 2,
-                        memory_index: 0,
+                        target: wasm_encoder::MemArgTarget::Memory(0),
+                        ordering: None,
                     }));
                     entry_base(&mut f);
                     f.instruction(&Instruction::GlobalGet(G_ADDR));
                     f.instruction(&Instruction::I32Store(MemArg {
                         offset: 8,
                         align: 2,
-                        memory_index: 0,
+                        target: wasm_encoder::MemArgTarget::Memory(0),
+                        ordering: None,
                     }));
                     f.instruction(&Instruction::End);
                     // restore stack [addr_base, value]

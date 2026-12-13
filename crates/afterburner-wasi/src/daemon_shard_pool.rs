@@ -982,6 +982,11 @@ pub fn set_exit_process_on_guest_exit(exit_process: bool) {
     EXIT_PROCESS_ON_GUEST_EXIT.store(exit_process, Ordering::Release);
 }
 
+/// Read the active process-wide guest-exit policy.
+pub(crate) fn exit_process_on_guest_exit() -> bool {
+    EXIT_PROCESS_ON_GUEST_EXIT.load(Ordering::Acquire)
+}
+
 /// Returns `true` when the shard must STOP (embedded guest exit): the
 /// caller breaks its event loop, which clears the shard's alive flag.
 fn dispatch_with_panic_isolation(
@@ -1025,6 +1030,18 @@ fn dispatch_with_panic_isolation(
                     "burn: shard {shard_idx} guest called process.exit({code}); embedded \
                      exit policy: stopping this shard, host process continues"
                 );
+                if let Some(rid) = req_id_for_cancel {
+                    cancel_pending_reply(&coord, rid);
+                }
+                return true;
+            }
+            if let AfterburnerError::PermissionDenied(reason) = &e {
+                // A trapped host-import permission denial (e.g. a denied
+                // `process.exit` under `allow_exit: false`) unwound the
+                // guest's wasm stack mid-handler; stop this shard cleanly
+                // rather than leaving it running half-dead.
+                let _ = flush_streams(daemon, stdout_hw, stderr_hw);
+                eprintln!("burn: shard {shard_idx} {kind} fatal permission error: {reason}");
                 if let Some(rid) = req_id_for_cancel {
                     cancel_pending_reply(&coord, rid);
                 }

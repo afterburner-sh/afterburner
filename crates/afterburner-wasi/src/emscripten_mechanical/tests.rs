@@ -123,7 +123,7 @@ fn make_mech_store_with_entropy(
     store.data_mut().entropy = entropy;
 
     // 4 pages = 256 KiB; the test buffer lives at guest offset 0x1000.
-    let mem_ty = wasmtime::MemoryType::new(4, None);
+    let mem_ty = wasmtime::MemoryType::new(4, None).expect("memory type");
     let mem = wasmtime::Memory::new(&mut store, mem_ty).expect("memory");
     store.data_mut().pyodide_memory = Some(mem);
 

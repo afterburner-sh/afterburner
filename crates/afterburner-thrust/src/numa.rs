@@ -259,6 +259,7 @@ fn detect_nodes() -> Vec<(usize, Vec<usize>)> {
 
 /// Parse a Linux `cpulist` (e.g. `"0-7,16-23"`) into an expanded
 /// `Vec<usize>`. Returns an empty vec on any parse error.
+#[cfg(any(target_os = "linux", test))]
 fn parse_cpulist(s: &str) -> Vec<usize> {
     let mut out = Vec::new();
     for group in s.split(',') {

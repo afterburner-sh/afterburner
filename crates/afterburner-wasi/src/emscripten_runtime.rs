@@ -565,7 +565,8 @@ pub fn wire_env_memory_and_table_in_store(
         layout.heap_base(memory_base) as u64 + HEAP_INITIAL_ALLOWANCE_BYTES;
     let required_pages = required_initial_bytes.div_ceil(WASM_PAGE_BYTES) as u32;
     let initial_pages = mem_cfg.initial_pages.max(required_pages);
-    let mem_ty = MemoryType::new(initial_pages, Some(mem_cfg.max_pages));
+    let mem_ty = MemoryType::new(initial_pages, Some(mem_cfg.max_pages))
+        .map_err(|e| AfterburnerError::Engine(format!("wasm memory type: {e}")))?;
     let memory = wasmtime::Memory::new(&mut *store, mem_ty)
         .map_err(|e| AfterburnerError::Engine(format!("wasm memory: {e}")))?;
     // Store the handle in EmbedderState so custom WASI shims can access
@@ -589,7 +590,8 @@ pub fn wire_env_memory_and_table_in_store(
         wasmtime::RefType::FUNCREF,
         layout.table_with_got_size(),
         None,
-    );
+    )
+    .map_err(|e| AfterburnerError::Engine(format!("pyodide table type: {e}")))?;
     let table = Table::new(&mut *store, tbl_ty, wasmtime::Ref::Func(None))
         .map_err(|e| AfterburnerError::Engine(format!("pyodide table: {e}")))?;
     // Store the handle in EmbedderState so invoke_dispatch can reach the table

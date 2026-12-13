@@ -264,7 +264,8 @@ impl Reencode for StoreTrap {
         let ma = MemArg {
             offset: 0,
             align: 2,
-            memory_index: 0,
+            target: wasm_encoder::MemArgTarget::Memory(0),
+            ordering: None,
         };
 
         while !reader.eof() {

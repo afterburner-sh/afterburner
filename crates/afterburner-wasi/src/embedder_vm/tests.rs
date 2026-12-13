@@ -683,3 +683,49 @@ fn nan_mode_plumbing() {
     ));
     assert!(!Engine::same(canonical.engine(), native.engine()));
 }
+
+/// Top-level `run_command_bounded` must enforce its wall-clock `timeout` even
+/// while the WASI guest is blocked inside a host `poll_oneoff` sleep (not just
+/// at guest epoch checks). Regression for `WasiP1Ctx::deadline` wiring.
+#[test]
+fn run_command_bounded_interrupts_poll_oneoff_at_deadline() {
+    let sleep_wasm = wat(r#"
+        (module
+            (import "wasi_snapshot_preview1" "poll_oneoff"
+                (func $poll (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (func (export "_start")
+                ;; Subscription at 0 (48 bytes): monotonic clock, relative 1 hour.
+                (i64.store (i32.const 0) (i64.const 1))
+                (i32.store8 (i32.const 8) (i32.const 0))
+                (i32.store (i32.const 16) (i32.const 1))
+                (i64.store (i32.const 24) (i64.const 3600000000000))
+                (i64.store (i32.const 32) (i64.const 0))
+                (i32.store16 (i32.const 40) (i32.const 0))
+                (drop (call $poll (i32.const 0) (i32.const 64) (i32.const 1) (i32.const 128)))))
+    "#);
+
+    let vm = shared_epoch_vm().expect("shared epoch vm");
+    let module = vm.compile(&sleep_wasm, true, |_| Ok(())).expect("compile");
+    let start = std::time::Instant::now();
+    let out = vm
+        .run_command_bounded(
+            &module,
+            WasiCommandOpts::new(),
+            None,
+            None,
+            Some(Duration::from_millis(150)),
+        )
+        .expect("run_command_bounded");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "top-level WASI poll_oneoff slept past timeout ({elapsed:?})"
+    );
+    assert_eq!(
+        out.outcome,
+        CommandOutcome::Timeout,
+        "expected CommandOutcome::Timeout, got {:?}",
+        out.outcome
+    );
+}

@@ -150,6 +150,11 @@ pub fn realpath_sync(path: &str, m: &Manifold) -> Result<String> {
 /// gates which directories the caller can list.
 pub fn readlink_sync(path: &str, m: &Manifold) -> Result<String> {
     use std::path::PathBuf;
+    if matches!(m.fs, FsAccess::None) {
+        return Err(AfterburnerError::PermissionDenied(
+            "fs read denied by manifold".into(),
+        ));
+    }
     let requested = PathBuf::from(path);
     let absolute = if requested.is_absolute() {
         requested
@@ -417,7 +422,7 @@ pub struct FileStat {
 /// path. The user already knows what they asked for; logs captured in
 /// shared sinks must not leak sensitive paths (`/home/user/.ssh/*`,
 /// credential-file locations, etc.).
-fn validate_read(path: &str, access: &FsAccess) -> Result<PathBuf> {
+pub fn validate_read(path: &str, access: &FsAccess) -> Result<PathBuf> {
     let roots: &[PathBuf] = match access {
         FsAccess::None => {
             return Err(AfterburnerError::PermissionDenied(
@@ -429,7 +434,7 @@ fn validate_read(path: &str, access: &FsAccess) -> Result<PathBuf> {
     resolve_within(path, roots, "fs read")
 }
 
-fn validate_write(path: &str, access: &FsAccess) -> Result<PathBuf> {
+pub fn validate_write(path: &str, access: &FsAccess) -> Result<PathBuf> {
     let roots: &[PathBuf] = match access {
         FsAccess::None => {
             return Err(AfterburnerError::PermissionDenied(

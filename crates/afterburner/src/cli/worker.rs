@@ -52,7 +52,8 @@ use super::manifold::build_manifold;
 /// Entry point for `burn run --internal-worker <file>`. The CLI's
 /// dispatcher routes here when `cli.internal_worker == true`.
 pub fn execute(cli: &Cli, source: &str, script_label: &str, user_args: &[String]) -> Result<()> {
-    let manifold = build_manifold(cli);
+    let mut manifold = build_manifold(cli);
+    manifold.allow_exit = true;
 
     // Bootstrap the child-role worker coordinator. This BLOCKS until
     // the parent writes the init frame to our stdin - that's the
@@ -103,13 +104,14 @@ pub fn execute(cli: &Cli, source: &str, script_label: &str, user_args: &[String]
     daemon.install_tls(Arc::clone(&tls));
 
     // UDP coordinator inherits the same manifold as net.
-    let dgram = afterburner_wasi::DaemonDgram::new(rt.handle(), manifold);
+    let dgram = afterburner_wasi::DaemonDgram::new(rt.handle(), manifold.clone());
     daemon.install_dgram(Arc::clone(&dgram));
 
-    // AF_UNIX coordinator: workers can use unix sockets too.
+    // AF_UNIX coordinator: workers can use unix sockets too, gated by manifold.
     #[cfg(unix)]
     {
-        let unix_coord = afterburner_wasi::daemon_unix::DaemonUnix::new(rt.handle());
+        let unix_coord =
+            afterburner_wasi::daemon_unix::DaemonUnix::with_manifold(rt.handle(), manifold);
         daemon.install_unix(unix_coord);
     }
 

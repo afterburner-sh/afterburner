@@ -54,11 +54,13 @@
 
 #![warn(missing_debug_implementations)]
 
-#[cfg(feature = "afb-run")]
+#[cfg(feature = "afb-run-slim")]
 pub mod afb_run;
 mod builder;
 #[cfg(feature = "bin")]
 pub mod cli;
+#[cfg(feature = "compile")]
+pub mod compile;
 #[cfg(feature = "ts")]
 pub mod esm;
 pub mod polyglot;
@@ -100,9 +102,10 @@ pub use afterburner_core as core;
 /// `afterburner-node-compat` - Plenum bundle source + host-side
 /// implementations of every Node built-in (fs / crypto / dns / zlib / …)
 /// plus the L3 shadow modules.
+#[cfg(feature = "node-compat")]
 pub use afterburner_node_compat as node_compat;
 
-#[cfg(feature = "wasm")]
+#[cfg(feature = "wasm-slim")]
 pub use afterburner_wasi as wasi;
 
 #[cfg(feature = "native")]
@@ -124,7 +127,7 @@ pub use afterburner_thrust as thrust_crate;
 // existing call sites keep compiling. New code should prefer the
 // crate-name aliases above (`afterburner::wasi`, `afterburner::ignite`).
 
-#[cfg(feature = "wasm")]
+#[cfg(feature = "wasm-slim")]
 pub mod wasm {
     //! WASM backend - untrusted code via Wasmtime + QuickJS plugin.
     pub use afterburner_wasi::*;
@@ -159,7 +162,7 @@ pub use builder::{Afterburner, AfterburnerBuilder, Mode};
 #[cfg(feature = "thrust")]
 pub use builder::ThreadedBuilder;
 
-#[cfg(feature = "afb-run")]
+#[cfg(feature = "afb-run-slim")]
 pub use afb_run::{AfbRunOutcome, AfbRunOutput, AfbRunRequest, run_afb_bytes};
 
 pub use polyglot::{Language, Outcome};

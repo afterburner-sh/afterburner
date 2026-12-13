@@ -23,32 +23,31 @@ required-features = ["bin"]
 
 [dependencies]
 afterburner-core = { workspace = true }
-afterburner-node-compat = { workspace = true }
-afterburner-wasi = { workspace = true, optional = true }
+afterburner-node-compat = { workspace = true, default-features = false, optional = true }
+afterburner-wasi = { workspace = true, default-features = false, optional = true }
 afterburner-ignite = { workspace = true, optional = true }
 afterburner-adaptive = { workspace = true, optional = true }
 afterburner-flow = { workspace = true, optional = true }
 afterburner-thrust = { workspace = true, optional = true }
-# Registry + package management (`burn login/publish/install/new/…`). Optional;
-# pulled in only by the `bin` feature (the CLI), never by library consumers.
-afterburner-cloud = { workspace = true, optional = true }
+# Registry + package management (`burn login/publish/install/new/…`) plus the
+# lean local package loader (`pkg::LocalPackage`) when `default-features = false`.
+# `compile` enables only the lean loader; `compile-registry` and `bin` enable
+# the full registry client (`afterburner-cloud/registry`).
+afterburner-cloud = { workspace = true, default-features = false, optional = true }
 # The lean `.afb` pack/unpack crate (no registry, no network, no anyhow) -
-# pulled in by `afb-run` so an embedder can parse and run one `.afb` without
-# the CLI's `afterburner-cloud` dependency. `bin` already gets `.afb` parsing
-# through `afterburner-cloud` (which re-exports this same crate), so `afb-run`
-# depending on it too is not a second copy of the format, just a lighter door
-# into it for embedders that don't want the registry client.
+# pulled in by `afb-run-slim` / `afb-run` / `compile` so an embedder can parse
+# and run or compile `.afb` packages without the CLI's registry client.
 afterburner-afb = { workspace = true, optional = true }
 serde_json = { workspace = true }
-toml = { workspace = true }
+toml = { workspace = true, optional = true }
 # bin-only — gated behind `bin` feature so library consumers don't pull them.
 clap = { workspace = true, optional = true }
 rustyline = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 nuclei = { workspace = true, optional = true }
-# Pulled in unconditionally — the CLI's tls envelope translator
-# encodes peer-cert-chain DER as base64 for the polyfill.
-base64 = { workspace = true }
+# bin-only — the CLI's tls envelope translator encodes peer-cert-chain DER as
+# base64 for the polyfill.
+base64 = { workspace = true, optional = true }
 # B8 — TypeScript strip-types via oxc. Gated behind `ts` because the
 # oxc graph adds ~3 MiB of binary size and non-TS users never pay it.
 oxc = { workspace = true, optional = true }
@@ -68,6 +67,7 @@ kovan-channel = { workspace = true, optional = true }
 # Path-only (no version): test-only deps, stripped from the published crate so they
 # impose no crates.io publish-order constraint (see afterburner-wasi for the full why).
 afterburner-afb = { path = "../afterburner-afb" }
+toml = { workspace = true }
 # Serialize tests that spawn long-lived `burn` subprocesses. Each
 # subprocess cold-starts the wasmtime engine + plugin (~seconds in
 # debug builds), and running them in parallel oversubscribes CPU
@@ -79,7 +79,7 @@ flate2 = { workspace = true }
 tar = { workspace = true }
 tempfile.workspace = true
 afterburner-core = { path = "../afterburner-core" }
-afterburner-wasi = { path = "../afterburner-wasi" }
+afterburner-wasi = { path = "../afterburner-wasi", default-features = false }
 # B7 tls test fixtures — generate self-signed certs and spin up a
 # rustls server over a nuclei stream in a background thread so the
 # burn-as-client tests don't need any external infrastructure.
@@ -119,14 +119,33 @@ kovan-channel.workspace = true
 # lazy `~/.burn` runtime fetch instead. (Putting them in default breaks CI:
 # build.rs panics when wasm-opt is absent.)
 default = ["wasm", "native", "thrust"]
-wasm = ["dep:afterburner-wasi"]
+# Lean WASM backend (Wasmtime + QuickJS + WASI + Pyodide + Ruby) without the
+# full Node.js built-in crypto/dns/zlib shims (`afterburner-node-compat`
+# RustCrypto, hickory-resolver, brotli/zstd/flate2). Ideal for embedders
+# running sealed JS sandboxes or precompiled WASI/Python/Ruby packages.
+wasm-slim = ["dep:afterburner-wasi"]
+# Full Node.js host shims (`node:crypto`, `node:dns`, `node:zlib`) and the
+# `afterburner::node_compat` re-export. When composed with `wasm-slim`, this
+# also wires the real Node host shims into `afterburner-wasi`.
+node-compat = [
+    "dep:afterburner-node-compat",
+    "afterburner-node-compat/crypto",
+    "afterburner-node-compat/dns",
+    "afterburner-node-compat/zlib",
+    "afterburner-wasi?/node-compat",
+]
+# Opt-in WebAssembly Text Format (WAT) support for `afterburner-wasi`
+# (`EmbedderVm::compile` / `register_precompiled`). Enabled in `wasm`,
+# `default`, and `bin`; stays off in `wasm-slim`, `afb-run-slim`, and `compile`.
+wat = ["afterburner-wasi?/wat"]
+wasm = ["wasm-slim", "node-compat", "wat"]
 # Bake the Python core (exnref wasm + stdlib zip) into the binary; passes through
 # to afterburner-wasi. Needs `wasm-opt` + network at build time.
 embed-core = ["afterburner-wasi?/embed-core"]
 # Bake the Ruby interpreter + stdlib tar into the binary; passes through to
 # afterburner-wasi. Needs network at build time (no `wasm-opt` required).
 embed-ruby = ["afterburner-wasi?/embed-ruby"]
-native = ["dep:afterburner-ignite"]
+native = ["dep:afterburner-ignite", "node-compat", "afterburner-node-compat/native"]
 adaptive = ["dep:afterburner-adaptive", "wasm", "native"]
 thrust = ["dep:afterburner-thrust", "wasm"]
 flow = ["dep:afterburner-flow", "wasm"]
@@ -135,13 +154,29 @@ flow = ["dep:afterburner-flow", "wasm"]
 # without the `bin` CLI deps. Forwards the wasi `daemon` feature (nuclei +
 # rustls); `bin` already implies it.
 daemon = ["wasm", "afterburner-wasi/daemon"]
-# `run_afb_bytes` - run one `.afb` to completion as a bounded, captured
-# one-shot (fuel/memory/timeout, stdin/stdout/stderr, no manifold widening).
-# For EMBEDDERS (a host that runs admitted plugins in-process is the
-# motivating case) that need to run a package without the `bin` CLI deps. Pulls in the lean
-# `afterburner-afb` pack/unpack crate (not `afterburner-cloud`, which `bin`
-# pulls in for the registry client) alongside `wasm`.
-afb-run = ["wasm", "dep:afterburner-afb"]
+# Lean `run_afb_bytes` — run one `.afb` to completion as a bounded, captured
+# one-shot without pulling the full Node.js crypto/dns/zlib shims or `bin` CLI
+# deps. Uses `wasm-slim` + `afterburner-afb`.
+afb-run-slim = ["wasm-slim", "dep:afterburner-afb"]
+# Full `run_afb_bytes` with the full `wasm` + `node-compat` host surface.
+afb-run = ["afb-run-slim", "wasm"]
+# Lean `.afb` compiler pipeline (`afterburner::compile::{dispatch_compile,
+# LocalPackage, lang::SourceLang}`) for embedders that compile local packages
+# (JS, Rust, Go, C, C++, Ruby, Python) without pulling the `bin` CLI deps
+# (`clap`, `rustyline`, `crossterm`, `dialoguer`), `adaptive`/`ignite`/`thrust`,
+# `daemon`, `oxc` (compose with `ts` to enable `.ts` transpilation), the
+# registry client (`afterburner-cloud/registry`), or the Node crypto/dns/zlib
+# host shims.
+compile = [
+    "wasm-slim",
+    "dep:afterburner-afb",
+    "dep:afterburner-cloud",
+    "dep:afterburner-node-compat",
+    "dep:anyhow",
+    "dep:toml",
+]
+# Extends `compile` with registry/pip/gem dependency resolution during compile.
+compile-registry = ["compile", "afterburner-cloud/registry"]
 # host-http propagates to afterburner-wasi only today; node-compat compiles
 # all host backends unconditionally (no feature block there).
 host-http = ["afterburner-wasi?/host-http"]
@@ -152,11 +187,13 @@ host-http = ["afterburner-wasi?/host-http"]
 # requires ESM lowering so `npm.js`'s `import('chalk')` etc. parse
 # under our CJS resolver — matches Node 24's default-on TS-strip.
 bin = [
+    "compile-registry",
     "dep:clap",
     "dep:rustyline",
     "dep:anyhow",
     "dep:nuclei",
-    "dep:afterburner-cloud",
+    "dep:base64",
+    "dep:toml",
     "dep:semver",
     "dep:libc",
     "dep:crossterm",

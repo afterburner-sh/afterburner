@@ -17,13 +17,12 @@
 //! rather than fall through to "no flag → CLI default open." The
 //! round-trip test in `tests/b10_security.rs` is the guardrail.
 //!
-//! The codec doesn't encode `crypto`, `child_process`, `allow_exit`,
-//! or `http_timeout_ms` - those have no CLI surface today (the CLI
-//! always sets them via `Manifold::open()` / `sealed()`). When a
-//! child needs a manifold whose narrow caps aren't expressible in
-//! flags (e.g. `crypto: true` but `fs: None`), the codec returns the
-//! tightest expressible flags and the child gets a slightly *narrower*
-//! manifold. Narrowing is safe; widening is not.
+//! The codec encodes `fs`, `net`, `env`, `listen`, `crypto`, `worker`, and
+//! `child_process`, and intentionally omits `allow_exit` and `http_timeout_ms`
+//! (which have no CLI flag surface). When a child needs a manifold whose narrow
+//! caps aren't expressible in flags (e.g. `FsAccess::ReadOnly` or
+//! `NetAccess::OutboundHttp`), the codec returns the tightest expressible flags
+//! and the child gets a *narrower* manifold. Narrowing is safe; widening is not.
 
 use afterburner_core::{EnvAccess, FsAccess, ListenAccess, Manifold, NetAccess};
 
@@ -34,7 +33,7 @@ use afterburner_core::{EnvAccess, FsAccess, ListenAccess, Manifold, NetAccess};
 /// * `Manifold::open()` → `[]` (CLI's default-open posture).
 /// * Anything else → `--sandbox` plus zero or more `--allow-*` flags.
 pub fn manifold_to_cli_args(m: &Manifold) -> Vec<String> {
-    if is_open(m) {
+    if m.is_open() {
         return Vec::new();
     }
     let mut out = vec!["--sandbox".to_string()];
@@ -50,26 +49,24 @@ pub fn manifold_to_cli_args(m: &Manifold) -> Vec<String> {
     if let Some(s) = encode_listen(&m.listen) {
         out.push(format!("--allow-listen={s}"));
     }
+    if m.crypto {
+        out.push("--allow-crypto".to_string());
+    }
+    if m.worker {
+        out.push("--allow-worker".to_string());
+    }
+    if m.child_process {
+        out.push("--allow-child-process".to_string());
+    }
     out
-}
-
-/// `Manifold::open()` shape. The CLI translates "no flags at all" into
-/// open, so this is the only case where we emit zero flags. Anything
-/// else uses `--sandbox` as the base and grants explicitly.
-fn is_open(m: &Manifold) -> bool {
-    matches!(&m.fs, FsAccess::ReadWrite(roots) if roots.is_empty())
-        && matches!(&m.net, NetAccess::OutboundFull(None))
-        && matches!(&m.env, EnvAccess::Full)
-        && matches!(&m.listen, ListenAccess::Any)
 }
 
 fn encode_fs(fs: &FsAccess) -> Option<String> {
     match fs {
-        FsAccess::None => None,
-        // `--allow-fs` only models ReadWrite today; ReadOnly downgrades to
-        // a narrower ReadWrite-rooted-at-... and we accept that. Worth
-        // noting for future flag expansion.
-        FsAccess::ReadOnly(roots) | FsAccess::ReadWrite(roots) => {
+        // `--allow-fs` maps to ReadWrite in the CLI; never widen ReadOnly
+        // into ReadWrite (narrowing to None upholds the security invariant).
+        FsAccess::None | FsAccess::ReadOnly(_) => None,
+        FsAccess::ReadWrite(roots) => {
             if roots.is_empty() {
                 // ReadWrite-everywhere - CLI grammar is `--allow-fs=*`.
                 Some("*".to_string())
@@ -82,11 +79,13 @@ fn encode_fs(fs: &FsAccess) -> Option<String> {
 
 fn encode_net(net: &NetAccess) -> Option<String> {
     match net {
-        NetAccess::None => None,
-        NetAccess::OutboundHttp(None) | NetAccess::OutboundFull(None) => Some("*".to_string()),
-        NetAccess::OutboundHttp(Some(hosts)) | NetAccess::OutboundFull(Some(hosts)) => {
+        // `--allow-net` maps to OutboundFull in the CLI; never widen
+        // OutboundHttp into OutboundFull (raw TCP/TLS).
+        NetAccess::None | NetAccess::OutboundHttp(_) => None,
+        NetAccess::OutboundFull(None) => Some("*".to_string()),
+        NetAccess::OutboundFull(Some(hosts)) => {
             if hosts.is_empty() {
-                Some("*".to_string())
+                None
             } else {
                 Some(hosts.join(","))
             }

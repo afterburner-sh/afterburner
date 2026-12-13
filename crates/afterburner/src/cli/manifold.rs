@@ -120,6 +120,14 @@ pub fn build_manifold(cli: &Cli) -> Manifold {
         m.crypto = true;
     }
 
+    if cli.allow_child_process {
+        m.child_process = true;
+    }
+
+    if cli.allow_worker {
+        m.worker = true;
+    }
+
     m
 }
 

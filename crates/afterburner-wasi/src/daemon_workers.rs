@@ -413,6 +413,12 @@ impl DaemonWorkers {
             }
         };
 
+        if !self.manifold.worker {
+            *last_error =
+                "worker_threads: permission denied (--allow-worker grant required)".into();
+            return errors::E_PERMISSION;
+        }
+
         let depth = current_worker_depth();
         if depth >= WORKER_DEPTH_LIMIT {
             *last_error = format!(
@@ -917,6 +923,13 @@ fn child_stdin_pump(
 fn canonicalise_for_read(path: &str, m: &Manifold) -> Result<PathBuf, String> {
     use afterburner_core::FsAccess;
 
+    let roots: &[PathBuf] = match &m.fs {
+        FsAccess::None => {
+            return Err("worker script blocked: fs access not granted".into());
+        }
+        FsAccess::ReadOnly(r) | FsAccess::ReadWrite(r) => r,
+    };
+
     let requested = PathBuf::from(path);
     let absolute = if requested.is_absolute() {
         requested
@@ -927,17 +940,8 @@ fn canonicalise_for_read(path: &str, m: &Manifold) -> Result<PathBuf, String> {
     };
     let canonical = absolute
         .canonicalize()
-        .map_err(|e| format!("canonicalize {}: {e}", absolute.display()))?;
+        .map_err(|e| format!("canonicalize: {e}"))?;
 
-    let roots: &[PathBuf] = match &m.fs {
-        FsAccess::None => {
-            return Err(format!(
-                "worker script {} blocked: fs access not granted",
-                canonical.display()
-            ));
-        }
-        FsAccess::ReadOnly(r) | FsAccess::ReadWrite(r) => r,
-    };
     if roots.is_empty() {
         return Ok(canonical);
     }
@@ -947,10 +951,7 @@ fn canonicalise_for_read(path: &str, m: &Manifold) -> Result<PathBuf, String> {
             return Ok(canonical);
         }
     }
-    Err(format!(
-        "worker script {} outside fs allow-list",
-        canonical.display()
-    ))
+    Err("worker script outside fs allow-list".into())
 }
 
 fn current_worker_depth() -> u32 {
@@ -960,12 +961,23 @@ fn current_worker_depth() -> u32 {
         .unwrap_or(0)
 }
 
-/// Merge the JSON env map into `cmd`. Reserved keys are skipped:
-/// `BURN_WORKER_DEPTH` (depth-cap defense) and `BURN_QUIET`
-/// (silent-mode contract) - letting JS override these would break
-/// the security envelope.
+/// Merge the JSON env map into `cmd`. Reserved keys (`BURN_WORKER_DEPTH`,
+/// `BURN_QUIET`) and loader/execution/shm-hijack variables (`LD_*`, `DYLD_*`,
+/// `PATH`, `IFS`, `ENV`, `BASH_ENV`, `NODE_OPTIONS`, `RUSTFLAGS`, `TMPDIR`)
+/// are filtered out so untrusted JS cannot hijack child dynamic linking,
+/// redirect shm paths, or break the depth-cap security envelope.
 fn apply_env_overrides(cmd: &mut Command, env_json: &str) {
-    const RESERVED: &[&str] = &[WORKER_DEPTH_ENV, "BURN_QUIET"];
+    const RESERVED: &[&str] = &[
+        WORKER_DEPTH_ENV,
+        "BURN_QUIET",
+        "PATH",
+        "IFS",
+        "ENV",
+        "BASH_ENV",
+        "NODE_OPTIONS",
+        "RUSTFLAGS",
+        "TMPDIR",
+    ];
     let v: serde_json::Value = match serde_json::from_str(env_json) {
         Ok(v) => v,
         Err(_) => return,
@@ -975,7 +987,11 @@ fn apply_env_overrides(cmd: &mut Command, env_json: &str) {
         None => return,
     };
     for (k, val) in map {
-        if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(k)) {
+        let upper = k.to_ascii_uppercase();
+        if upper.starts_with("LD_")
+            || upper.starts_with("DYLD_")
+            || RESERVED.iter().any(|r| r.eq_ignore_ascii_case(k))
+        {
             continue;
         }
         let s = match val {

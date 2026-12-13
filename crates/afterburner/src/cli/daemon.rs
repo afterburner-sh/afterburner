@@ -134,7 +134,10 @@ pub fn execute(cli: &Cli, source: &str, script_label: &str, user_args: &[String]
     }
 
     let invocation = build_invocation(cli, script_label, user_args);
-    let manifold = build_manifold(cli);
+    let mut manifold = build_manifold(cli);
+    // Standalone CLI invocations own their subprocess and honor `process.exit(code)`.
+    // Library callers (`Afterburner`, `WasmCombustor`) enforce `Manifold::allow_exit`.
+    manifold.allow_exit = true;
 
     // Start the nuclei runtime for the listeners + signal handlers; its
     // workers run them off the main thread.
@@ -199,7 +202,7 @@ pub fn execute(cli: &Cli, source: &str, script_label: &str, user_args: &[String]
         engine: combustor.engine().clone(),
         instance_pre: Arc::clone(combustor.instance_pre()),
         init_bytecode: Arc::clone(&init_bytecode),
-        manifold,
+        manifold: manifold.clone(),
         state_store: Some(combustor.state_store().clone()),
         host_context: None,
         daemon_http: Arc::clone(&daemon_http),
@@ -210,7 +213,10 @@ pub fn execute(cli: &Cli, source: &str, script_label: &str, user_args: &[String]
         shutdown: Arc::clone(&shutdown),
         queue_depth_per_shard: None,
         #[cfg(unix)]
-        unix_coord: Some(afterburner_wasi::daemon_unix::DaemonUnix::new(rt.handle())),
+        unix_coord: Some(afterburner_wasi::daemon_unix::DaemonUnix::with_manifold(
+            rt.handle(),
+            manifold,
+        )),
     }) {
         Ok(p) => p,
         Err(e) => {

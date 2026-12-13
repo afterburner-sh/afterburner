@@ -121,7 +121,8 @@ impl Reencode for BigMalloc {
             let ma = MemArg {
                 offset: 0,
                 align: 2,
-                memory_index: 0,
+                target: wasm_encoder::MemArgTarget::Memory(0),
+                ordering: None,
             };
             // if (size_u >= threshold) record size; size = param0.
             f.instruction(&Instruction::LocalGet(0));

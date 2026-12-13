@@ -47,7 +47,7 @@ default-members = [
 exclude = ["examples"]
 
 [workspace.package]
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 rust-version = "1.99"
 authors = ["Theo Bulut <info@afterburner.sh>"]
@@ -65,21 +65,21 @@ keywords = ["javascript", "wasm", "sandbox", "runtime"]
 categories = ["wasm", "development-tools"]
 
 [workspace.dependencies]
-afterburner = { version = "0.3.3", path = "crates/afterburner" }
-afterburner-core = { version = "0.3.3", path = "crates/afterburner-core" }
-afterburner-wasi = { version = "0.3.3", path = "crates/afterburner-wasi" }
-afterburner-wasi-host = { version = "0.3.3", path = "crates/afterburner-wasi-host" }
-afterburner-quic = { version = "0.3.3", path = "crates/afterburner-quic" }
-afterburner-h3 = { version = "0.3.3", path = "crates/afterburner-h3" }
-afterburner-h3-quic = { version = "0.3.3", path = "crates/afterburner-h3-quic" }
-afterburner-h2 = { version = "0.3.3", path = "crates/afterburner-h2" }
-afterburner-ignite = { version = "0.3.3", path = "crates/afterburner-ignite" }
-afterburner-flow = { version = "0.3.3", path = "crates/afterburner-flow" }
-afterburner-adaptive = { version = "0.3.3", path = "crates/afterburner-adaptive" }
-afterburner-node-compat = { version = "0.3.3", path = "crates/afterburner-node-compat" }
-afterburner-thrust = { version = "0.3.3", path = "crates/afterburner-thrust" }
-afterburner-afb = { version = "0.3.3", path = "crates/afterburner-afb" }
-afterburner-cloud = { version = "0.3.3", path = "crates/afterburner-cloud" }
+afterburner = { version = "0.3.4", path = "crates/afterburner" }
+afterburner-core = { version = "0.3.4", path = "crates/afterburner-core" }
+afterburner-wasi = { version = "0.3.4", path = "crates/afterburner-wasi" }
+afterburner-wasi-host = { version = "0.3.4", path = "crates/afterburner-wasi-host" }
+afterburner-quic = { version = "0.3.4", path = "crates/afterburner-quic" }
+afterburner-h3 = { version = "0.3.4", path = "crates/afterburner-h3" }
+afterburner-h3-quic = { version = "0.3.4", path = "crates/afterburner-h3-quic" }
+afterburner-h2 = { version = "0.3.4", path = "crates/afterburner-h2" }
+afterburner-ignite = { version = "0.3.4", path = "crates/afterburner-ignite" }
+afterburner-flow = { version = "0.3.4", path = "crates/afterburner-flow" }
+afterburner-adaptive = { version = "0.3.4", path = "crates/afterburner-adaptive" }
+afterburner-node-compat = { version = "0.3.4", path = "crates/afterburner-node-compat" }
+afterburner-thrust = { version = "0.3.4", path = "crates/afterburner-thrust" }
+afterburner-afb = { version = "0.3.4", path = "crates/afterburner-afb" }
+afterburner-cloud = { version = "0.3.4", path = "crates/afterburner-cloud" }
 # The two crates that are never published (publish = false) are path-only: cargo drops a path-only
 # dev-dependency when it packages a crate, and would look a versioned one up on crates.io.
 # The guest plugin, built for wasm32-wasip1 by its own build.sh.
@@ -89,7 +89,7 @@ afterburner-mock-http = { path = "crates/afterburner-mock-http" }
 
 # The runtime of every async path: thread-per-core, io_uring with an epoll
 # fallback. The afterburner workspace has no other async runtime.
-nuclei = { version = "0.5.8", default-features = false, features = ["iouring", "epoll", "attributes"] }
+nuclei = { version = "0.5.10", default-features = false, features = ["iouring", "epoll", "attributes"] }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 async-trait = "0.1"
 
@@ -161,7 +161,21 @@ crossterm = "0.29"
 # prompt rendering (no editor/fuzzy/history extras).
 dialoguer = { version = "0.12", default-features = false }
 
-wasmtime = { version = "49", features = ["cranelift", "cache", "gc"] }
+wasmtime = { version = "51", default-features = false, features = [
+    "runtime",
+    "std",
+    "cranelift",
+    "cache",
+    "pooling-allocator",
+    "gc",
+    "gc-drc",
+    "gc-copying",
+    "gc-null",
+    "parallel-compilation",
+    "threads",
+    "backtrace",
+    "anyhow",
+] }
 anyhow = "1"
 
 # B2 daemon-mode HTTP server plumbing. The listeners run on nuclei; these
@@ -193,10 +207,10 @@ rcgen = "0.14"
 # compile cost.
 # QUIC, HTTP/3 and HTTP/2 are afterburner's own crates on nuclei (from quinn 0.11.12, h3 0.0.8,
 # h3-quinn 0.0.10, h2 0.4.20; NOTICE): the package rename keeps their import paths.
-quinn = { package = "afterburner-quic", path = "crates/afterburner-quic", version = "0.3.3", default-features = false, features = ["rustls-ring", "log"] }
-h3 = { package = "afterburner-h3", path = "crates/afterburner-h3", version = "0.3.3" }
-h3-quinn = { package = "afterburner-h3-quic", path = "crates/afterburner-h3-quic", version = "0.3.3" }
-h2 = { package = "afterburner-h2", path = "crates/afterburner-h2", version = "0.3.3" }
+quinn = { package = "afterburner-quic", path = "crates/afterburner-quic", version = "0.3.4", default-features = false, features = ["rustls-ring", "log"] }
+h3 = { package = "afterburner-h3", path = "crates/afterburner-h3", version = "0.3.4" }
+h3-quinn = { package = "afterburner-h3-quic", path = "crates/afterburner-h3-quic", version = "0.3.4" }
+h2 = { package = "afterburner-h2", path = "crates/afterburner-h2", version = "0.3.4" }
 httparse = "1"
 httpdate = "1"
 
@@ -208,7 +222,7 @@ httpdate = "1"
 # amalgamation (~2 MB compile-time cost). `cache` enables
 # `prepare_cached`/`CachedStatement`, so repeated `db.run`/`get`/`all`
 # calls with the same SQL skip re-parsing and re-planning.
-rusqlite = { version = "0.40", default-features = false, features = ["bundled", "cache"] }
+rusqlite = { version = "0.40", default-features = false, features = ["bundled", "cache", "hooks", "limits"] }
 
 # L3 shadow for `sharp`. Both crates are 100% pure Rust:
 #   * `image` — codec layer (PNG, JPEG, WebP, GIF, BMP, TIFF)

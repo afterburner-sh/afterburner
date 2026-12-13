@@ -23,7 +23,8 @@
 //! (the same lazy-fetch + sha256-verify pattern as `javy` and `wasi-sdk`). Set
 //! `WASI_VFS=<path>` to override the binary.
 
-use afterburner_cloud::afterburner_afb::Afb;
+use afterburner_afb::Afb;
+#[cfg(feature = "compile-registry")]
 use afterburner_cloud::gem_client::GemClient;
 use afterburner_cloud::pkg::LocalPackage;
 use afterburner_wasi::bundle;
@@ -33,7 +34,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::bundle_wasm_into_afb;
+use super::{bundle_wasm_into_afb, coord_str, style};
 
 /// Guest VFS root for the package's source files.
 pub const GUEST_SRC_MOUNT: &str = "/src";
@@ -60,7 +61,7 @@ pub fn compile_ruby_to_wasm(
     out_path: &Path,
     wasm_only: bool,
 ) -> Result<()> {
-    let coord = super::super::registry::coord_str(&local);
+    let coord = coord_str(&local);
     let entry_rel = local.manifest.package.entry.clone();
 
     // Step 1: ensure wasi-vfs CLI.
@@ -75,17 +76,17 @@ pub fn compile_ruby_to_wasm(
     let gem_files: BTreeMap<String, Vec<u8>> = if gem_section.is_empty() {
         BTreeMap::new()
     } else {
-        crate::cli::style::spin("resolving gems", || resolve_gems(&gem_section))
+        style::spin("resolving gems", || resolve_gems(&gem_section))
             .context("resolving [gem] dependencies")?
     };
 
     // Build a source .afb first (for the manifest + manifold, mirrors native path).
-    let (source_bytes, _) = crate::cli::style::spin("packing source", || local.build())
-        .context("building source .afb")?;
+    let (source_bytes, _) =
+        style::spin("packing source", || local.build()).context("building source .afb")?;
     let afb = Afb::from_bytes(&source_bytes).context("reparsing source .afb (this is a bug)")?;
 
     // Stage files + run wasi-vfs.
-    let wasm_bytes = crate::cli::style::spin("compiling Ruby to wasm", || {
+    let wasm_bytes = style::spin("compiling Ruby to wasm", || {
         pack_ruby_wasm(&vfs_bin, &ruby_runtime, &afb, &entry_rel, &gem_files)
     })?;
 
@@ -292,6 +293,7 @@ fn pack_ruby_wasm(
 /// Uses the same `GemClient::resolve_all` the Ruby source runner uses.
 /// Only pure-Ruby gems are accepted (the client rejects native-ext gems).
 /// Returns an empty map when `gem_section` is empty.
+#[cfg(feature = "compile-registry")]
 fn resolve_gems(gem_section: &BTreeMap<String, String>) -> Result<BTreeMap<String, Vec<u8>>> {
     if gem_section.is_empty() {
         return Ok(BTreeMap::new());
@@ -310,6 +312,11 @@ fn resolve_gems(gem_section: &BTreeMap<String, String>) -> Result<BTreeMap<Strin
         }
     }
     Ok(out)
+}
+
+#[cfg(not(feature = "compile-registry"))]
+fn resolve_gems(_gem_section: &BTreeMap<String, String>) -> Result<BTreeMap<String, Vec<u8>>> {
+    anyhow::bail!("[gem] dependency resolution requires the `compile-registry` (or `bin`) feature")
 }
 
 /// The guest script path for a Ruby wasm package entry.

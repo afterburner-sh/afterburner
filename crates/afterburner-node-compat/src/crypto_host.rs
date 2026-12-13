@@ -509,6 +509,13 @@ pub fn aes_cbc_decrypt(
     }
 }
 
+/// Maximum derived key length for KDF host functions (`pbkdf2Sync`, `scryptSync`).
+pub const MAX_KDF_KEY_LEN: usize = 16 * 1024 * 1024;
+/// Maximum PBKDF2 iteration count so untrusted callers cannot pin a host thread.
+pub const MAX_PBKDF2_ITERS: u32 = 10_000_000;
+/// Maximum scrypt working memory (`128 * N * r`) allowed per call (64 MiB).
+pub const MAX_SCRYPT_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+
 /// PBKDF2-HMAC-SHA variants.
 pub fn pbkdf2_sync(
     digest: &str,
@@ -522,6 +529,16 @@ pub fn pbkdf2_sync(
         return Err(AfterburnerError::PermissionDenied(
             "crypto.pbkdf2Sync".into(),
         ));
+    }
+    if key_len > MAX_KDF_KEY_LEN {
+        return Err(AfterburnerError::Host(format!(
+            "pbkdf2: key_len {key_len} exceeds maximum allowed ({MAX_KDF_KEY_LEN})"
+        )));
+    }
+    if iters > MAX_PBKDF2_ITERS {
+        return Err(AfterburnerError::Host(format!(
+            "pbkdf2: iterations {iters} exceeds maximum allowed ({MAX_PBKDF2_ITERS})"
+        )));
     }
     let mut out = vec![0u8; key_len];
     match digest.to_ascii_lowercase().as_str() {
@@ -552,12 +569,28 @@ pub fn scrypt_sync(
             "crypto.scryptSync".into(),
         ));
     }
+    if key_len > MAX_KDF_KEY_LEN {
+        return Err(AfterburnerError::Host(format!(
+            "scrypt: key_len {key_len} exceeds maximum allowed ({MAX_KDF_KEY_LEN})"
+        )));
+    }
     // `scrypt::Params` takes log2(N) as a u8. Reject non-power-of-2 N so
     // we don't silently alter the user's requested work factor.
     if n == 0 || (n & (n - 1)) != 0 {
         return Err(AfterburnerError::Host(format!(
             "scrypt: N must be a power of 2, got {n}"
         )));
+    }
+    let mem_bytes = 128u64
+        .checked_mul(u64::from(n))
+        .and_then(|v| v.checked_mul(u64::from(r)));
+    match mem_bytes {
+        Some(bytes) if bytes <= MAX_SCRYPT_MEMORY_BYTES => {}
+        _ => {
+            return Err(AfterburnerError::Host(format!(
+                "scrypt: memory requirement 128 * N({n}) * r({r}) exceeds maximum allowed ({MAX_SCRYPT_MEMORY_BYTES} bytes)"
+            )));
+        }
     }
     let log_n = n.trailing_zeros() as u8;
     let params = scrypt::Params::new(log_n, r, p, key_len)
@@ -683,4 +716,18 @@ pub fn timing_safe_equal(a: &[u8], b: &[u8]) -> bool {
         acc |= a[i] ^ b[i];
     }
     acc == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kdf_rejects_excessive_parameters() {
+        let m = Manifold::open();
+        assert!(pbkdf2_sync("sha256", b"pw", b"salt", MAX_PBKDF2_ITERS + 1, 32, &m).is_err());
+        assert!(pbkdf2_sync("sha256", b"pw", b"salt", 1, MAX_KDF_KEY_LEN + 1, &m).is_err());
+        assert!(scrypt_sync(b"pw", b"salt", 1 << 20, 8, 1, 32, &m).is_err());
+        assert!(scrypt_sync(b"pw", b"salt", 16, 1, 1, MAX_KDF_KEY_LEN + 1, &m).is_err());
+    }
 }

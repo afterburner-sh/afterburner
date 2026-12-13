@@ -14,15 +14,16 @@
 //! hold their own [`SignHandleStore`] - one per `HostState` in the
 //! WASM path, one per thread-local on the native path.
 
+use crate::bounded_handles::{BoundedHandles, handle_gone};
 use crate::crypto_host::DigestState;
-use afterburner_core::{AfterburnerError, Result};
-use kovan_map::HopscotchMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use afterburner_core::Result;
 
+/// Live handles are capped (see `bounded_handles`): opening one
+/// past the cap evicts the oldest live handle, so a daemon that abandons
+/// handles stays bounded without ever bricking `createSign` / `createVerify`.
 #[derive(Default)]
 pub struct SignHandleStore {
-    states: HopscotchMap<u64, DigestState>,
-    next_id: AtomicU64,
+    handles: BoundedHandles<DigestState>,
 }
 
 impl SignHandleStore {
@@ -32,20 +33,16 @@ impl SignHandleStore {
 
     pub fn open(&self, algorithm: &str) -> Result<u64> {
         let state = DigestState::new(algorithm)?;
-        // Start ids at 1 so `0` is reserved as "invalid" - the JS glue
-        // can check the return value cheaply.
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        self.states.insert(id, state);
-        Ok(id)
+        Ok(self.handles.insert(state))
     }
 
     pub fn update(&self, handle: u64, data: &[u8]) -> Result<()> {
         let mut state = self
-            .states
-            .get(&handle)
-            .ok_or_else(|| AfterburnerError::Host(format!("sign handle {handle} not found")))?;
+            .handles
+            .get(handle)
+            .ok_or_else(|| handle_gone("sign", handle))?;
         state.update(data);
-        self.states.insert(handle, state);
+        self.handles.replace(handle, state);
         Ok(())
     }
 
@@ -53,8 +50,41 @@ impl SignHandleStore {
     /// one-shot finalization. Subsequent calls on the same handle
     /// fail with a clear message.
     pub fn take(&self, handle: u64) -> Result<DigestState> {
-        self.states
-            .remove(&handle)
-            .ok_or_else(|| AfterburnerError::Host(format!("sign handle {handle} not found")))
+        self.handles
+            .remove(handle)
+            .ok_or_else(|| handle_gone("sign", handle))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::bounded_handles::MAX_STREAMING_HANDLES;
+
+    #[test]
+    fn abandoned_sign_handles_evict_oldest_without_bricking() {
+        let store = SignHandleStore::new();
+        let ids: Vec<u64> = (0..MAX_STREAMING_HANDLES + 32)
+            .map(|_| store.open("RS256").expect("open"))
+            .collect();
+        for &evicted_id in &ids[..32] {
+            assert!(store.take(evicted_id).is_err());
+        }
+        let latest = *ids.last().unwrap();
+        store.update(latest, b"payload").expect("update latest");
+        assert!(store.take(latest).is_ok());
+    }
+
+    #[test]
+    fn long_lived_handle_survives_two_thousand_others() {
+        let store = SignHandleStore::new();
+        let keeper = store.open("RS256").expect("open keeper");
+        for _ in 0..2000 {
+            let id = store.open("RS256").expect("open");
+            store.take(id).expect("take");
+        }
+        store.update(keeper, b"payload").expect("keeper still open");
+        assert!(store.take(keeper).is_ok());
     }
 }

@@ -427,6 +427,12 @@ impl DaemonNet {
             *last_error = "net.listen: empty host".into();
             return errors::E_BAD_HOST;
         }
+        if !crate::daemon_net_gate::listen_port_allowed(&self.manifold.listen, port) {
+            *last_error = format!(
+                "permission denied: net.listen on port {port} is not granted by the manifold"
+            );
+            return errors::E_PERMISSION;
+        }
 
         // Multi-shard arbitration: when shared_claims is set, only
         // the shard that wins the lock-free CAS does the real bind.

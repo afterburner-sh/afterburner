@@ -143,6 +143,7 @@ pub struct WasiP1Ctx {
     wasi: WasiCtx,
     adapter: WasiP1Adapter,
     hostcall_fuel: usize,
+    deadline: Option<std::time::Instant>,
 }
 
 impl WasiP1Ctx {
@@ -152,7 +153,21 @@ impl WasiP1Ctx {
             wasi,
             adapter: WasiP1Adapter::new(),
             hostcall_fuel: 0,
+            deadline: None,
         }
+    }
+
+    /// Attach an optional wall-clock deadline enforced by `poll_oneoff` so
+    /// blocking clock sleeps cannot outlive an outer execution timeout.
+    #[must_use]
+    pub fn deadline(mut self, deadline: Option<std::time::Instant>) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
+    /// Update the optional wall-clock deadline enforced by `poll_oneoff`.
+    pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.deadline = deadline;
     }
 
     fn consume_fuel(&mut self, fuel: usize) -> Result<()> {
@@ -2330,7 +2345,25 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
                     .contains(types::Subclockflags::SUBSCRIPTION_CLOCK_ABSTIME)
                     && self.wasi.filesystem.allow_blocking_current_thread
                 {
-                    std::thread::sleep(std::time::Duration::from_nanos(clocksub.timeout));
+                    let mut dur = std::time::Duration::from_nanos(clocksub.timeout);
+                    if let Some(deadline) = self.deadline {
+                        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                        if rem.is_zero() {
+                            return Err(types::Error::trap(wasmtime::Error::from(
+                                wasmtime::Trap::Interrupt,
+                            )));
+                        }
+                        dur = dur.min(rem);
+                    }
+                    std::thread::sleep(dur);
+                    if self
+                        .deadline
+                        .is_some_and(|d| std::time::Instant::now() >= d)
+                    {
+                        return Err(types::Error::trap(wasmtime::Error::from(
+                            wasmtime::Trap::Interrupt,
+                        )));
+                    }
                     memory.write(
                         events,
                         types::Event {
@@ -2348,6 +2381,19 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
             }
         }
 
+        let deadline = self.deadline;
+        let remaining_ns: Option<u64> = if let Some(d) = deadline {
+            let rem = d.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                return Err(types::Error::trap(wasmtime::Error::from(
+                    wasmtime::Trap::Interrupt,
+                )));
+            }
+            Some(rem.as_nanos().min(u128::from(u64::MAX)) as u64)
+        } else {
+            None
+        };
+
         let subs = subs.as_array(nsubscriptions);
         let events = events.as_array(nsubscriptions);
         let n = usize::try_from(nsubscriptions).unwrap_or(usize::MAX);
@@ -2357,11 +2403,12 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
 
         let mut temp = TempResources {
             ctx: self,
-            pollables: Vec::with_capacity(n),
+            pollables: Vec::with_capacity(n.saturating_add(usize::from(remaining_ns.is_some()))),
             inputs: Vec::new(),
             outputs: Vec::new(),
         };
-        let mut borrowed_pollables = Vec::with_capacity(n);
+        let mut borrowed_pollables =
+            Vec::with_capacity(n.saturating_add(usize::from(remaining_ns.is_some())));
         for sub in subs.iter() {
             let sub = memory.read(sub?)?;
             let p = match sub.u {
@@ -2385,11 +2432,20 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
                         _ => return Err(types::Errno::Inval.into()),
                     };
                     if absolute {
-                        monotonic_clock::Host::subscribe_instant(&mut temp.ctx.clocks(), timeout)
+                        let clamped = if let Some(rem_ns) = remaining_ns {
+                            let mono_now = monotonic_clock::Host::now(&mut temp.ctx.clocks())
+                                .context("failed to call `monotonic_clock::now`")
+                                .map_err(types::Error::trap)?;
+                            timeout.min(mono_now.saturating_add(rem_ns))
+                        } else {
+                            timeout
+                        };
+                        monotonic_clock::Host::subscribe_instant(&mut temp.ctx.clocks(), clamped)
                             .context("failed to call `monotonic_clock::subscribe_instant`")
                             .map_err(types::Error::trap)?
                     } else {
-                        monotonic_clock::Host::subscribe_duration(&mut temp.ctx.clocks(), timeout)
+                        let clamped = remaining_ns.map_or(timeout, |rem_ns| timeout.min(rem_ns));
+                        monotonic_clock::Host::subscribe_duration(&mut temp.ctx.clocks(), clamped)
                             .context("failed to call `monotonic_clock::subscribe_duration`")
                             .map_err(types::Error::trap)?
                     }
@@ -2460,6 +2516,17 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
             borrowed_pollables.push(p.borrowed());
             temp.pollables.push(p);
         }
+        let deadline_idx: Option<u32> = if let Some(rem_ns) = remaining_ns {
+            let guard = monotonic_clock::Host::subscribe_duration(&mut temp.ctx.clocks(), rem_ns)
+                .context("failed to call `monotonic_clock::subscribe_duration` for deadline")
+                .map_err(types::Error::trap)?;
+            let idx = u32::try_from(borrowed_pollables.len()).unwrap_or(u32::MAX);
+            borrowed_pollables.push(guard.borrowed());
+            temp.pollables.push(guard);
+            Some(idx)
+        } else {
+            None
+        };
         let ready: HashSet<_> = temp
             .ctx
             .table
@@ -2470,6 +2537,14 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
             .into_iter()
             .collect();
         drop(temp);
+
+        if deadline_idx.is_some_and(|idx| ready.contains(&idx))
+            || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+        {
+            return Err(types::Error::trap(wasmtime::Error::from(
+                wasmtime::Trap::Interrupt,
+            )));
+        }
 
         let mut count: types::Size = 0;
         for (sub, event) in (0..)

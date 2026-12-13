@@ -22,10 +22,31 @@
 
 use bcrypt::DEFAULT_COST;
 
+/// Hard ceiling on bcrypt cost factor so untrusted callers (or crafted PHC
+/// strings passed to `verify`) cannot pin a host thread for hours (`2^31`).
+pub const MAX_COST: u32 = 14;
+
+/// Parse the 2-digit cost field from a bcrypt PHC string (`$2a$CC$...`,
+/// `$2b$CC$...`, `$2y$CC$...`, `$2x$CC$...`).
+fn parse_bcrypt_cost(hash: &str) -> Option<u32> {
+    let rest = hash.strip_prefix('$')?;
+    let (_version, after_version) = rest.split_once('$')?;
+    let (cost_str, _rest) = after_version.split_once('$')?;
+    cost_str.parse::<u32>().ok()
+}
+
 /// `bcrypt::hash(password, cost)` - returns the full PHC-formatted
 /// hash string on success, or an error string on failure.
 pub fn hash(password: &str, cost: u32) -> Result<String, String> {
     let cost = if cost == 0 { DEFAULT_COST } else { cost };
+    if !(4..=31).contains(&cost) {
+        return Err(format!("bcrypt hash: cost {cost} out of range (4..=31)"));
+    }
+    if cost > MAX_COST {
+        return Err(format!(
+            "bcrypt hash: cost {cost} exceeds maximum allowed ({MAX_COST})"
+        ));
+    }
     bcrypt::hash(password, cost).map_err(|e| format!("bcrypt hash: {e}"))
 }
 
@@ -34,6 +55,13 @@ pub fn hash(password: &str, cost: u32) -> Result<String, String> {
 /// as an `Err` so the JS side can distinguish "wrong password"
 /// from "bad hash string".
 pub fn verify(password: &str, hash: &str) -> Result<bool, String> {
+    if let Some(cost) = parse_bcrypt_cost(hash)
+        && cost > MAX_COST
+    {
+        return Err(format!(
+            "bcrypt verify: cost {cost} exceeds maximum allowed ({MAX_COST})"
+        ));
+    }
     bcrypt::verify(password, hash).map_err(|e| format!("bcrypt verify: {e}"))
 }
 
@@ -66,4 +94,18 @@ pub fn gen_salt(rounds: u32) -> Result<String, String> {
     // h = "$2b$04$<22-char-salt>...". Preserve the version prefix (h[..4]),
     // rewrite the 2-digit cost, keep the 22-char salt (h[7..29]).
     Ok(format!("{}{:02}${}", &h[..4], rounds, &h[7..29]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_rejects_cost_above_ceiling_instead_of_silently_weakening() {
+        let err = hash("secret", MAX_COST + 1).expect_err("cost above MAX_COST must error");
+        assert!(
+            err.contains("exceeds maximum allowed"),
+            "unexpected error: {err}"
+        );
+    }
 }

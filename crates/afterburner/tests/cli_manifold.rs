@@ -259,3 +259,27 @@ fn sandbox_with_allow_net_grants_only_net() {
         other => panic!("got {other:?}"),
     }
 }
+
+#[test]
+fn allow_worker_does_not_grant_child_process() {
+    let mut cli = CliBuilder::default().sandbox().build();
+    cli.allow_worker = true;
+    let m = build_manifold(&cli);
+    assert!(m.worker, "--allow-worker should set manifold.worker");
+    assert!(
+        !m.child_process,
+        "--allow-worker must NOT set manifold.child_process"
+    );
+
+    let mut cli_cp = CliBuilder::default().sandbox().build();
+    cli_cp.allow_child_process = true;
+    let m_cp = build_manifold(&cli_cp);
+    assert!(
+        m_cp.child_process,
+        "--allow-child-process should set manifold.child_process"
+    );
+    assert!(
+        !m_cp.worker,
+        "--allow-child-process must NOT set manifold.worker"
+    );
+}
