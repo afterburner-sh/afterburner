@@ -3,7 +3,7 @@
 All notable changes to afterburner are documented here. This project adheres to
 [Semantic Versioning](https://semver.org).
 
-## [Unreleased]
+## [0.3.4] - 2026-12-13
 
 ### Performance
 
@@ -62,6 +62,7 @@ All notable changes to afterburner are documented here. This project adheres to
   49 (`.cwasm` files in on-disk AOT caches, including `WasmCombustor::serialize_module` /
   `register_precompiled_deserialize` and the plugin `.cwasm` cache) are rejected by Wasmtime
   51, so embedders with an on-disk compile cache pay a one-time cold recompile on upgrade.
+- Every crate of the workspace goes to 0.3.4.
 
 ## [0.3.3] - 2026-11-17
 
