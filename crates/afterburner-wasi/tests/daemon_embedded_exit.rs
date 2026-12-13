@@ -101,8 +101,42 @@ fn embedded_policy_guest_exit_stops_the_shard_not_the_host() {
     rt.shutdown_timeout(Duration::from_secs(2));
 }
 
+const SEALED_CHILD_ENV: &str = "AFTERBURNER_SEALED_EXIT_CHILD";
+
+/// The shard reports a guest exit on the process stderr, and the two ways a
+/// sealed guest's `process.exit` can reach it read differently: the embedded
+/// exit policy branch in `host_process_exit` yields the `ProcessExit` wording,
+/// while a deleted branch falls through to the permission-denied wording. Both
+/// stop the shard, so the test re-runs itself as a child and reads its stderr.
 #[test]
 fn embedded_policy_sealed_guest_exit_stops_the_shard_not_the_host() {
+    if std::env::var_os(SEALED_CHILD_ENV).is_some() {
+        sealed_guest_exit_stops_the_shard();
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().expect("test exe path"))
+        .args([
+            "--exact",
+            "embedded_policy_sealed_guest_exit_stops_the_shard_not_the_host",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(SEALED_CHILD_ENV, "1")
+        .output()
+        .expect("run child test process");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "child failed: {stderr}");
+    assert!(
+        stderr.contains("guest called process.exit(1); embedded exit policy"),
+        "sealed guest exit must take the ProcessExit path; stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("fatal permission error"),
+        "sealed guest exit must not surface as a permission denial; stderr: {stderr}"
+    );
+}
+
+fn sealed_guest_exit_stops_the_shard() {
     set_exit_process_on_guest_exit(false);
 
     let rt = nuclei::Runtime::new().expect("build nuclei runtime");

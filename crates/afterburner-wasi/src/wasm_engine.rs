@@ -18,7 +18,7 @@
 //! * `WasmCombustor::new` pre-compiles the plugin module once and, unless
 //!   [`WasmConfig::spawn_epoch_ticker`] opts out, starts the shared epoch
 //!   ticker. An embedder that opts out drives the wall-clock deadline
-//!   itself via `engine().increment_epoch()` on its own scheduler.
+//!   itself via `increment_epoch()` on its own scheduler.
 //! * `ignite(source)` hashes the source and stashes it in-memory - no
 //!   compilation. `ScriptId` is content-addressed so identical sources
 //!   hash identically across backends (`Adaptive` relies on that).
@@ -201,18 +201,17 @@ pub struct WasmConfig {
     /// spawn entirely - `WasmCombustor::new` then owns zero threads on
     /// this axis.
     ///
-    /// An embedder that opts out is responsible for calling
-    /// [`WasmCombustor::increment_epoch`] (or ticking both
-    /// [`WasmCombustor::engine`] and [`WasmCombustor::nested_engine`])
-    /// periodically itself (from whatever scheduler it already runs - a timer
-    /// task on an existing async runtime, for instance), or every `Store`'s
-    /// epoch deadline (`FuelGauge::timeout_ms`) never fires and only the fuel
-    /// bound remains. [`WasmCombustor::engine`] and
-    /// [`WasmCombustor::nested_engine`] return `Clone`-able handles for
-    /// exactly this purpose; `Engine::increment_epoch(&self)` takes a shared
-    /// reference, so no synchronization is needed to drive them from another
-    /// thread. With no ticker of ours there is no backlog to add: a timeout
-    /// counts exactly the ticks the embedder issues.
+    /// An embedder that opts out should call
+    /// [`WasmCombustor::increment_epoch`] periodically itself (from whatever
+    /// scheduler it already runs - a timer task on an existing async
+    /// runtime, for instance), or no `FuelGauge::timeout_ms` deadline ever
+    /// fires. Ticking [`WasmCombustor::engine`] alone still bounds JS and
+    /// precompiled modules, but nested `WebAssembly.*` wall-clock timeouts
+    /// need `increment_epoch`. A nested call that carries a fuel budget is
+    /// bounded by fuel even when nothing ticks. `increment_epoch` takes a
+    /// shared reference, so no synchronization is needed to drive it from
+    /// another thread. With no ticker of ours there is no backlog to add: a
+    /// timeout counts exactly the ticks the embedder issues.
     pub spawn_epoch_ticker: Option<bool>,
     /// `None` (default) keeps today's hard-coded pool size
     /// (`POOL_TOTAL_MEMORIES`, 128). `Some(n)` sizes the pooling
@@ -346,11 +345,9 @@ const DYN_TARGET: &str = "wasm32-wasip1-dyn";
 
 pub struct WasmCombustor {
     engine: Engine,
-    /// Separate engine for nested `WebAssembly.*` modules loaded inside a
-    /// script: uses epoch interruption only (no per-basic-block `consume_fuel`
-    /// overhead) and inherits `WasmConfig::parallel_compilation`,
-    /// `spawn_epoch_ticker`, and `ticker_governance`.
-    nested_engine: Engine,
+    /// Separate engines for nested `WebAssembly.*` modules loaded inside a
+    /// script (see [`NestedEngines`]).
+    nested: NestedEngines,
     /// Source store keyed by SHA-256 of the user-facing source. `ignite`
     /// hashes and stashes so `thrust` can locate the original on a
     /// `ScriptNotFound` retry path. The hot path reads from
@@ -432,7 +429,7 @@ pub struct WasmCombustor {
 impl WasmCombustor {
     pub fn new(config: WasmConfig) -> Result<Self> {
         let engine = build_engine(&config)?;
-        let nested_engine = build_nested_engine(&config)?;
+        let nested = build_nested_engines(&config)?;
         let plugin_module = build_plugin_module(&engine)?;
 
         // Build the linker once with every host import resolved, then
@@ -452,7 +449,11 @@ impl WasmCombustor {
             .unwrap_or(true)
             .then(|| Arc::new(chamber::EpochClock::new(std::time::Instant::now())));
         let ticker = if let Some(clock) = epoch_clock.clone() {
-            let engines_for_ticker = [engine.clone(), nested_engine.clone()];
+            let engines_for_ticker = [
+                engine.clone(),
+                nested.unmetered.clone(),
+                nested.metered.clone(),
+            ];
             let shutdown = ticker_shutdown.clone();
             let ticker_name = config
                 .ticker_governance
@@ -461,7 +462,7 @@ impl WasmCombustor {
                 ticker_name,
                 config.ticker_governance.clone(),
                 move || {
-                    chamber::run_epoch_ticker_engines(&engines_for_ticker, clock, || {
+                    chamber::run_epoch_ticker(&engines_for_ticker, clock, || {
                         !shutdown.load(Ordering::Acquire)
                     })
                 },
@@ -477,7 +478,7 @@ impl WasmCombustor {
 
         Ok(Self {
             engine,
-            nested_engine,
+            nested,
             source_store: HopscotchMap::new(),
             bytecode_cache: HopscotchMap::new(),
             sealed_cache: HopscotchMap::new(),
@@ -591,7 +592,7 @@ impl WasmCombustor {
         );
         let mut store = chamber::prepare_store(
             &self.engine,
-            &self.nested_engine,
+            &self.nested,
             self.epoch_clock.as_ref(),
             state,
             &limits,
@@ -945,7 +946,7 @@ impl WasmCombustor {
 
         let mut store = chamber::fire(
             &self.engine,
-            &self.nested_engine,
+            &self.nested,
             self.epoch_clock.as_ref(),
             &sealed.instance_pre,
             state,
@@ -997,7 +998,7 @@ impl WasmCombustor {
 
         let mut store = chamber::prepare_store(
             &self.engine,
-            &self.nested_engine,
+            &self.nested,
             self.epoch_clock.as_ref(),
             state,
             limits,
@@ -1127,7 +1128,7 @@ impl WasmCombustor {
         );
         let mut store = chamber::prepare_store(
             &self.engine,
-            &self.nested_engine,
+            &self.nested,
             self.epoch_clock.as_ref(),
             state,
             &limits,
@@ -1145,25 +1146,22 @@ impl WasmCombustor {
     }
 
     /// Shared engine - DaemonRuntime::instantiate uses this when the
-    /// CLI constructs the daemon from combustor internals.
+    /// CLI constructs the daemon from combustor internals. Ticking it alone
+    /// still bounds JS and precompiled modules, but not nested
+    /// `WebAssembly.*` code: an embedder that opted out of the ticker calls
+    /// [`Self::increment_epoch`] instead.
     pub fn engine(&self) -> &Engine {
         &self.engine
     }
 
-    /// Engine backing nested `WebAssembly.*` modules loaded by scripts.
-    /// Embedders using `WasmConfig::spawn_epoch_ticker = Some(false)` can
-    /// clone this alongside [`Self::engine`] (or call [`Self::increment_epoch`])
-    /// to drive timeouts on both primary and nested WebAssembly execution.
-    pub fn nested_engine(&self) -> &Engine {
-        &self.nested_engine
-    }
-
-    /// Advance the epoch on both the primary plugin engine and the nested
-    /// WebAssembly engine. Intended for embedders that set
-    /// `WasmConfig::spawn_epoch_ticker = Some(false)`.
+    /// Advance the epoch on the plugin engine and both nested WebAssembly
+    /// engines. Embedders that set `WasmConfig::spawn_epoch_ticker =
+    /// Some(false)` call this on their own scheduler; it is the supported
+    /// way to enforce a wall-clock timeout on nested `WebAssembly.*` code.
     pub fn increment_epoch(&self) {
         self.engine.increment_epoch();
-        self.nested_engine.increment_epoch();
+        self.nested.unmetered.increment_epoch();
+        self.nested.metered.increment_epoch();
     }
 
     /// Pre-resolved plugin instance - shared between thrust + daemon.
@@ -1310,7 +1308,7 @@ impl WasmCombustor {
         // surface is consistent across the UDF paths.
         let mut store = chamber::fire(
             &self.engine,
-            &self.nested_engine,
+            &self.nested,
             self.epoch_clock.as_ref(),
             &self.instance_pre,
             state,
@@ -1434,7 +1432,7 @@ impl WasmCombustor {
         state.transpile_hook = self.transpile_hook.clone();
         let mut store = chamber::fire(
             &self.engine,
-            &self.nested_engine,
+            &self.nested,
             self.epoch_clock.as_ref(),
             &self.instance_pre,
             state,
@@ -1598,18 +1596,44 @@ fn build_engine(wasm_config: &WasmConfig) -> Result<Engine> {
     Engine::new(&config).map_err(|e| AfterburnerError::Engine(format!("engine init: {e}")))
 }
 
-/// Build the nested `WebAssembly.*` engine paired with a [`WasmCombustor`].
-/// Uses epoch interruption only (no per-basic-block `consume_fuel` overhead)
-/// and inherits `WasmConfig::parallel_compilation` so single-threaded embedders
-/// never touch rayon on nested compiles either.
-fn build_nested_engine(wasm_config: &WasmConfig) -> Result<Engine> {
-    let mut config = base_config();
-    config
-        .epoch_interruption(true)
-        .cranelift_opt_level(OptLevel::Speed)
-        .parallel_compilation(wasm_config.parallel_compilation.unwrap_or(true))
-        .wasm_threads(false);
-    Engine::new(&config).map_err(|e| AfterburnerError::Engine(format!("nested engine init: {e}")))
+/// The engines behind nested `WebAssembly.*` modules. `unmetered` runs
+/// epoch interruption only (tight loops stay near native speed); `metered`
+/// adds `consume_fuel` and serves calls that carry a `FuelGauge::fuel`
+/// budget, so that budget is exact work and holds even when nothing ticks.
+/// Both inherit `WasmConfig::parallel_compilation` and have wasm threads off.
+pub(crate) struct NestedEngines {
+    pub(crate) unmetered: Engine,
+    pub(crate) metered: Engine,
+}
+
+impl NestedEngines {
+    /// The engine for a call with (`true`) or without a fuel budget, and
+    /// whether that engine is metered.
+    pub(crate) fn for_fuel(&self, fuel_bounded: bool) -> (&Engine, bool) {
+        if fuel_bounded {
+            (&self.metered, true)
+        } else {
+            (&self.unmetered, false)
+        }
+    }
+}
+
+fn build_nested_engines(wasm_config: &WasmConfig) -> Result<NestedEngines> {
+    let build = |metered: bool| {
+        let mut config = base_config();
+        config
+            .epoch_interruption(true)
+            .consume_fuel(metered)
+            .cranelift_opt_level(OptLevel::Speed)
+            .parallel_compilation(wasm_config.parallel_compilation.unwrap_or(true))
+            .wasm_threads(false);
+        Engine::new(&config)
+            .map_err(|e| AfterburnerError::Engine(format!("nested engine init: {e}")))
+    };
+    Ok(NestedEngines {
+        unmetered: build(false)?,
+        metered: build(true)?,
+    })
 }
 
 /// Cranelift-compiling the 8.5 MiB plugin module from scratch costs
@@ -2009,7 +2033,7 @@ impl Combustor for WasmCombustor {
         state.transpile_hook = self.transpile_hook.clone();
         let mut store = chamber::prepare_store(
             &self.engine,
-            &self.nested_engine,
+            &self.nested,
             self.epoch_clock.as_ref(),
             state,
             limits,
@@ -2099,7 +2123,7 @@ impl Combustor for WasmCombustor {
         state.transpile_hook = self.transpile_hook.clone();
         let mut store = chamber::prepare_store(
             &self.engine,
-            &self.nested_engine,
+            &self.nested,
             self.epoch_clock.as_ref(),
             state,
             limits,

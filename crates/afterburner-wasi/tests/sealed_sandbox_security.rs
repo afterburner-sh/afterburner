@@ -10,6 +10,9 @@
 use afterburner_core::{AfterburnerError, Combustor, FuelGauge, Manifold};
 use afterburner_wasi::{WasmCombustor, WasmConfig};
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 fn combustor() -> WasmCombustor {
     WasmCombustor::new(WasmConfig::default()).unwrap()
@@ -247,6 +250,204 @@ fn nested_wasm_infinite_loop_hits_timeout() {
         matches!(err, AfterburnerError::Timeout),
         "expected Timeout from nested wasm loop, got {err:?}"
     );
+}
+
+/// Script that runs the nested `spin` export, which never returns.
+fn nested_spin_source() -> String {
+    let bytes_js = js_byte_array(&spin_wasm());
+    format!(
+        r#"
+        module.exports = () => {{
+            const mod = new WebAssembly.Module(new Uint8Array({bytes_js}));
+            const inst = new WebAssembly.Instance(mod);
+            inst.exports.spin();
+            return 'unexpected';
+        }};
+        "#
+    )
+}
+
+fn no_ticker_combustor() -> Arc<WasmCombustor> {
+    Arc::new(
+        WasmCombustor::new(WasmConfig {
+            spawn_epoch_ticker: Some(false),
+            ..WasmConfig::default()
+        })
+        .unwrap(),
+    )
+}
+
+/// Run one thrust on its own thread and fail the test if it does not return
+/// within `within`, so a missing bound shows up as a failure, not a hang.
+fn thrust_within(
+    c: &Arc<WasmCombustor>,
+    src: &str,
+    limits: FuelGauge,
+    within: Duration,
+) -> afterburner_core::Result<serde_json::Value> {
+    let id = c.ignite(src).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let c = Arc::clone(c);
+    std::thread::spawn(move || {
+        let _ = tx.send(c.thrust(&id, &json!(null), &limits));
+    });
+    rx.recv_timeout(within)
+        .expect("thrust did not return: nested WebAssembly is unbounded")
+}
+
+#[test]
+fn nested_wasm_fuel_budget_holds_when_nothing_ticks() {
+    let c = no_ticker_combustor();
+    let limits = FuelGauge {
+        fuel: Some(50_000_000),
+        timeout_ms: Some(60_000),
+        manifold: Manifold::sealed(),
+        ..FuelGauge::default()
+    };
+    let err =
+        thrust_within(&c, &nested_spin_source(), limits, Duration::from_secs(20)).unwrap_err();
+    assert!(
+        matches!(err, AfterburnerError::FuelExhausted),
+        "expected FuelExhausted with no epoch ticking, got {err:?}"
+    );
+}
+
+fn counting_source() -> String {
+    let wasm = wat::parse_str(WORK_WAT).expect("compile work wat");
+    let bytes_js = js_byte_array(&wasm);
+    format!(
+        r#"
+        module.exports = () => {{
+            const inst = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({bytes_js})));
+            return inst.exports.work({WORK_ITERATIONS});
+        }};
+        "#
+    )
+}
+
+/// Counts to its argument and returns it.
+const WORK_WAT: &str = r#"
+    (module
+        (func (export "work") (param $n i32) (result i32)
+            (local $i i32)
+            (loop $l
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br_if $l (i32.lt_u (local.get $i) (local.get $n))))
+            (local.get $i)))
+"#;
+
+const WORK_ITERATIONS: u32 = 5_000_000;
+const WORK_FUEL: u64 = 80_000_000;
+
+#[test]
+fn nested_wasm_fuel_is_deterministic() {
+    let c = no_ticker_combustor();
+    let src = counting_source();
+    let limits = |fuel| FuelGauge {
+        fuel: Some(fuel),
+        timeout_ms: Some(60_000),
+        manifold: Manifold::sealed(),
+        ..FuelGauge::default()
+    };
+    let within = Duration::from_secs(30);
+    for _ in 0..2 {
+        let out = thrust_within(&c, &src, limits(WORK_FUEL), within).expect("budget B passes");
+        assert_eq!(out, json!(WORK_ITERATIONS));
+    }
+    for _ in 0..2 {
+        let err = thrust_within(&c, &src, limits(WORK_FUEL / 4), within).unwrap_err();
+        assert!(
+            matches!(err, AfterburnerError::FuelExhausted),
+            "budget B/4 must exhaust, got {err:?}"
+        );
+    }
+}
+
+/// Fuel the nested module burns is taken from the caller: three runs of
+/// `work` cost more than `WORK_FUEL`, which one run fits in.
+#[test]
+fn nested_wasm_fuel_is_debited_from_the_caller() {
+    let c = no_ticker_combustor();
+    let wasm = wat::parse_str(WORK_WAT).expect("compile work wat");
+    let bytes_js = js_byte_array(&wasm);
+    let src = format!(
+        r#"
+        module.exports = () => {{
+            const inst = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({bytes_js})));
+            let total = 0;
+            for (let i = 0; i < 3; i++) total += inst.exports.work({WORK_ITERATIONS});
+            return total;
+        }};
+        "#
+    );
+    let limits = FuelGauge {
+        fuel: Some(WORK_FUEL),
+        timeout_ms: Some(60_000),
+        manifold: Manifold::sealed(),
+        ..FuelGauge::default()
+    };
+    let err = thrust_within(&c, &src, limits, Duration::from_secs(30)).unwrap_err();
+    assert!(
+        matches!(err, AfterburnerError::FuelExhausted),
+        "three nested runs must exhaust a budget sized for one, got {err:?}"
+    );
+}
+
+/// A fuel budget too large to matter, so only the timeout can stop the call:
+/// it puts the call on the fuel-metered nested engine.
+const FUEL_NEVER_EXHAUSTED: u64 = u64::MAX / 4;
+
+/// The wall-clock timeout holds on both nested engines (with and without a
+/// fuel budget) under the internal ticker.
+#[test]
+fn nested_wasm_times_out_on_the_internal_ticker() {
+    let c = Arc::new(combustor());
+    for fuel in [None, Some(FUEL_NEVER_EXHAUSTED)] {
+        let limits = FuelGauge {
+            fuel,
+            timeout_ms: Some(300),
+            manifold: Manifold::sealed(),
+            ..FuelGauge::default()
+        };
+        let err =
+            thrust_within(&c, &nested_spin_source(), limits, Duration::from_secs(5)).unwrap_err();
+        assert!(
+            matches!(err, AfterburnerError::Timeout),
+            "fuel {fuel:?}: got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn nested_wasm_timeout_with_embedder_driven_epochs() {
+    let c = no_ticker_combustor();
+    let stop = Arc::new(AtomicBool::new(false));
+    let driver = {
+        let (c, stop) = (Arc::clone(&c), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                c.increment_epoch();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+    };
+    let results: Vec<_> = [None, Some(FUEL_NEVER_EXHAUSTED)]
+        .into_iter()
+        .map(|fuel| {
+            let limits = FuelGauge {
+                fuel,
+                timeout_ms: Some(300),
+                manifold: Manifold::sealed(),
+                ..FuelGauge::default()
+            };
+            thrust_within(&c, &nested_spin_source(), limits, Duration::from_secs(5))
+        })
+        .collect();
+    stop.store(true, Ordering::Release);
+    driver.join().unwrap();
+    for res in results {
+        assert!(matches!(res, Err(AfterburnerError::Timeout)), "got {res:?}");
+    }
 }
 
 // ---------------------------------------------------------------------

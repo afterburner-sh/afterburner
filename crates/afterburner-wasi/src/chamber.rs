@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use wasmtime::{Engine, InstancePre, Store, Trap};
 
 use crate::host::HostState;
+use crate::wasm_engine::NestedEngines;
 
 /// Epoch ticker period. Minimum timeout granularity = one tick.
 pub(crate) const TICK_PERIOD_MS: u64 = 10;
@@ -110,43 +111,24 @@ impl EpochPacer {
     }
 }
 
-/// Drives `engine`'s epoch for as long as `running` answers `true`:
-/// sleep one period, then catch up to elapsed time ([`EpochPacer`]).
-/// `clock` is what stores armed on this engine read their backlog from.
-#[allow(dead_code)]
+/// Drives every engine in `engines` in lockstep for as long as `running`
+/// answers `true`: sleep one period, then catch up to elapsed time
+/// ([`EpochPacer`]). `clock` is what stores armed on these engines read
+/// their backlog from.
 pub(crate) fn run_epoch_ticker(
-    engine: &Engine,
-    clock: Arc<EpochClock>,
-    running: impl Fn() -> bool,
-) {
-    run_epoch_ticker_with(engine, clock, running, || {
-        thread::sleep(Duration::from_millis(TICK_PERIOD_MS));
-    });
-}
-
-/// Drives every engine in `engines` in lockstep from one governed ticker
-/// thread so `WasmCombustor`'s primary and nested WebAssembly engines share
-/// a single epoch ticker and a single [`EpochClock`].
-pub(crate) fn run_epoch_ticker_engines(
     engines: &[Engine],
     clock: Arc<EpochClock>,
     running: impl Fn() -> bool,
 ) {
-    let mut pacer = EpochPacer::new(clock);
-    while running() {
+    run_epoch_ticker_with(engines, clock, running, || {
         thread::sleep(Duration::from_millis(TICK_PERIOD_MS));
-        pacer.tick(Instant::now(), || {
-            for engine in engines {
-                engine.increment_epoch();
-            }
-        });
-    }
+    });
 }
 
 /// [`run_epoch_ticker`] with the sleep between wakes supplied by the
 /// caller, so a test can make a wake late on purpose.
 pub(crate) fn run_epoch_ticker_with(
-    engine: &Engine,
+    engines: &[Engine],
     clock: Arc<EpochClock>,
     running: impl Fn() -> bool,
     mut nap: impl FnMut(),
@@ -154,7 +136,11 @@ pub(crate) fn run_epoch_ticker_with(
     let mut pacer = EpochPacer::new(clock);
     while running() {
         nap();
-        pacer.tick(Instant::now(), || engine.increment_epoch());
+        pacer.tick(Instant::now(), || {
+            for engine in engines {
+                engine.increment_epoch();
+            }
+        });
     }
 }
 
@@ -183,11 +169,11 @@ const STDERR_DIAGNOSIS_CAP: usize = 4 * 1024;
 
 /// Build the per-call `Store`: wire the memory limiter, charge the
 /// fuel budget (`u64::MAX` when unlimited), bind the nested WebAssembly
-/// loader to `nested_engine` + `clock`, and arm the epoch deadline from
+/// loader to the `nested` engine matching the fuel budget + `clock`, and arm the epoch deadline from
 /// `timeout_ms` (effectively-infinite when absent).
 pub(crate) fn prepare_store(
     engine: &Engine,
-    nested_engine: &Engine,
+    nested: &NestedEngines,
     clock: Option<&Arc<EpochClock>>,
     state: HostState,
     limits: &FuelGauge,
@@ -200,9 +186,10 @@ pub(crate) fn prepare_store(
     store.data_mut().limiter_tripped = limits.limiter_tripped.clone();
     store.data_mut().memory_bytes = limits.memory_bytes;
     store.data_mut().fuel_bounded = limits.fuel.is_some();
+    let (nested_engine, metered) = nested.for_fuel(limits.fuel.is_some());
     store
         .data_mut()
-        .configure_wasm_loader(nested_engine.clone(), clock.cloned());
+        .configure_wasm_loader(nested_engine.clone(), clock.cloned(), metered);
     store.limiter(|s| s.limiter());
 
     let fuel = limits.fuel.unwrap_or(u64::MAX);
@@ -258,14 +245,14 @@ pub(crate) fn instantiate_and_start(
 /// diagnostic events (e.g. `wasm.thrust` → `wasm.thrust.timeout`).
 pub(crate) fn fire(
     engine: &Engine,
-    nested_engine: &Engine,
+    nested: &NestedEngines,
     clock: Option<&Arc<EpochClock>>,
     instance_pre: &InstancePre<HostState>,
     state: HostState,
     limits: &FuelGauge,
     scope: &str,
 ) -> Result<Store<HostState>> {
-    let mut store = prepare_store(engine, nested_engine, clock, state, limits)?;
+    let mut store = prepare_store(engine, nested, clock, state, limits)?;
     let call_result = instantiate_and_start(&mut store, instance_pre)?;
     // Output-ceiling overflow wins over whatever the trap looks like:
     // the guest-visible failure is an opaque errno-29 write error (or
@@ -455,7 +442,7 @@ mod tests {
             thread::spawn(move || {
                 let mut first = true;
                 run_epoch_ticker_with(
-                    &engine,
+                    std::slice::from_ref(&engine),
                     clock,
                     || running.load(Ordering::Acquire),
                     || {

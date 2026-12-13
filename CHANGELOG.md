@@ -23,10 +23,13 @@ All notable changes to afterburner are documented here. This project adheres to
   typed `AfterburnerError::PermissionDenied` (no raw wasm backtrace); under the embedded daemon
   exit policy (`set_exit_process_on_guest_exit(false)`), guest `process.exit` terminates only
   the shard cleanly regardless of `allow_exit`.
-- Nested `WebAssembly.*` modules run on a per-combustor engine using epoch interruption and
-  coarse-grain fuel charging, inheriting `WasmConfig::spawn_epoch_ticker`, `parallel_compilation`,
-  and `ticker_governance` from `WasmCombustor` (with `WasmCombustor::increment_epoch()` /
-  `nested_engine()` for embedder-driven epochs).
+- Nested `WebAssembly.*` modules run on per-combustor engines, inheriting
+  `WasmConfig::spawn_epoch_ticker`, `parallel_compilation`, and `ticker_governance` from
+  `WasmCombustor`. A nested call under `FuelGauge::fuel` runs on a fuel-metered engine and is
+  charged exact fuel, so it is bounded even when nothing ticks an epoch; other nested calls use
+  epoch interruption only. An embedder that opts out of the ticker should call
+  `WasmCombustor::increment_epoch()`: ticking `engine()` alone still bounds JS and precompiled
+  modules, but nested `WebAssembly.*` wall-clock timeouts need `increment_epoch()`.
 - Outbound UDP (`dgram.Socket.prototype.send` implicit `bind(0)`) is permitted under
   `NetAccess::OutboundFull` without requiring a `ListenAccess` grant; explicit non-zero port
   binds remain gated on `ListenAccess`.
