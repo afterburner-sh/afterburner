@@ -74,6 +74,16 @@ impl NpmClient {
     pub fn resolve_all(&self, roots: &BTreeMap<String, String>) -> Result<NpmResolution> {
         ecosystem::resolve_all(self, roots)
     }
+
+    /// Resolve like [`Self::resolve_all`], but install exactly the versions
+    /// `pins` records, verifying each download against the pinned integrity.
+    pub fn resolve_locked(
+        &self,
+        roots: &BTreeMap<String, String>,
+        pins: &ecosystem::Pins,
+    ) -> Result<NpmResolution> {
+        ecosystem::resolve_locked(self, roots, pins)
+    }
 }
 
 // ---- EcosystemClient impl --------------------------------------------------

@@ -14,6 +14,7 @@
 //! `NpmClient`, `PipClient`, and `GemClient` are thin adapters.
 
 use crate::error::{CloudError, Result};
+use crate::lock::LOCKFILE_NAME;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -117,6 +118,29 @@ pub fn resolve_all(
     client: &dyn EcosystemClient,
     roots: &BTreeMap<String, String>,
 ) -> Result<EcosystemResolution> {
+    walk(client, roots, None)
+}
+
+/// The versions a lock file pins: name -> version -> integrity, with the
+/// integrity in the form the client's `fetch_artifact` verifies.
+pub type Pins = BTreeMap<String, BTreeMap<String, String>>;
+
+/// Same walk as [`resolve_all`], but only pinned versions are chosen, each
+/// download is verified against the integrity the lock recorded, and a pin the
+/// roots no longer reach is an error, so the result is exactly the locked set.
+pub fn resolve_locked(
+    client: &dyn EcosystemClient,
+    roots: &BTreeMap<String, String>,
+    pins: &Pins,
+) -> Result<EcosystemResolution> {
+    walk(client, roots, Some(pins))
+}
+
+fn walk(
+    client: &dyn EcosystemClient,
+    roots: &BTreeMap<String, String>,
+    pins: Option<&Pins>,
+) -> Result<EcosystemResolution> {
     let eco = client.ecosystem_name();
     let mut out = EcosystemResolution::default();
     // Queue: (name, specifier, requester "name@version" or None for roots).
@@ -155,7 +179,10 @@ pub fn resolve_all(
         }
         let releases = &version_cache[&name];
 
-        let rel = pick_release(eco, &name, &spec, releases, client)?;
+        let rel = match pins {
+            Some(pins) => pick_pinned(eco, &name, &spec, releases, client, pins)?,
+            None => pick_release(eco, &name, &spec, releases, client)?,
+        };
         let bytes = client.fetch_artifact(&rel)?;
         let files = client.extract(&name, &bytes)?;
 
@@ -185,7 +212,53 @@ pub fn resolve_all(
             files,
         });
     }
+    if let Some(pins) = pins {
+        let unused = pins
+            .iter()
+            .flat_map(|(n, vs)| vs.keys().map(move |v| (n, v)))
+            .find(|(n, v)| !resolved_versions.get(*n).is_some_and(|rs| rs.contains(v)));
+        if let Some((name, version)) = unused {
+            return Err(CloudError::Resolve(format!(
+                "{eco} {name}@{version}: pinned in {LOCKFILE_NAME} but the manifest no longer \
+                 needs it; run `burn install` to update it"
+            )));
+        }
+    }
     Ok(out)
+}
+
+/// Like [`pick_release`], but only among versions the lock pins; the returned
+/// release carries the lock's integrity so the download is verified against it.
+fn pick_pinned(
+    eco: &str,
+    name: &str,
+    spec: &str,
+    releases: &[EcosystemRelease],
+    client: &dyn EcosystemClient,
+    pins: &Pins,
+) -> Result<EcosystemRelease> {
+    let pinned = pins.get(name);
+    // Highest in list order among releases that are pinned and satisfy `spec`.
+    let hit = releases
+        .iter()
+        .filter(|r| client.satisfies(&r.version, spec))
+        .filter_map(|r| pinned.and_then(|p| p.get(&r.version)).map(|i| (r, i)))
+        .last();
+    if let Some((rel, integrity)) = hit {
+        let mut rel = rel.clone();
+        rel.integrity = integrity.clone();
+        return Ok(rel);
+    }
+    let missing = pinned.and_then(|p| p.keys().find(|v| client.satisfies(v, spec)));
+    Err(CloudError::Resolve(match missing {
+        Some(version) => format!(
+            "{eco} {name}@{version}: pinned in {LOCKFILE_NAME} but the registry no longer offers it"
+        ),
+        None => format!(
+            "{eco} {name}: {LOCKFILE_NAME} pins no version that satisfies {spec:?}; \
+             run `burn install` to update it"
+        ),
+    }))
 }
 
 /// Pick the best release satisfying `spec`, highest version first (prerelease
@@ -328,4 +401,194 @@ pub fn registry_agent() -> ureq::Agent {
         .max_redirects(5)
         .build()
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use semver::{Version, VersionReq};
+
+    /// In-memory registry: name -> releases in ascending version order.
+    #[derive(Default)]
+    struct Fake {
+        releases: BTreeMap<String, Vec<EcosystemRelease>>,
+    }
+
+    fn bytes_for(name: &str, version: &str) -> Vec<u8> {
+        format!("{name}@{version}").into_bytes()
+    }
+
+    impl Fake {
+        fn add(&mut self, name: &str, version: &str, deps: &[(&str, &str)]) {
+            self.releases
+                .entry(name.into())
+                .or_default()
+                .push(EcosystemRelease {
+                    version: version.into(),
+                    artifact_url: format!("fake://{name}/{version}"),
+                    integrity: String::from_utf8(bytes_for(name, version)).unwrap(),
+                    deps: deps
+                        .iter()
+                        .map(|(n, s)| ((*n).into(), (*s).into()))
+                        .collect(),
+                });
+        }
+    }
+
+    impl EcosystemClient for Fake {
+        fn versions(&self, name: &str) -> Result<Vec<EcosystemRelease>> {
+            self.releases
+                .get(name)
+                .cloned()
+                .ok_or_else(|| CloudError::Package(format!("package not found: {name}")))
+        }
+        fn fetch_artifact(&self, rel: &EcosystemRelease) -> Result<Vec<u8>> {
+            let id = rel.artifact_url.trim_start_matches("fake://");
+            let (name, version) = id.split_once('/').unwrap();
+            let bytes = bytes_for(name, version);
+            let real = String::from_utf8(bytes.clone()).unwrap();
+            if rel.integrity != real {
+                return Err(CloudError::DigestMismatch {
+                    expected: rel.integrity.clone(),
+                    got: real,
+                });
+            }
+            Ok(bytes)
+        }
+        fn satisfies(&self, version: &str, spec: &str) -> bool {
+            if spec == "*" {
+                return true;
+            }
+            match (Version::parse(version), VersionReq::parse(spec)) {
+                (Ok(v), Ok(r)) => r.matches(&v),
+                _ => false,
+            }
+        }
+        fn extract(&self, _name: &str, bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
+            Ok(BTreeMap::from([("index.js".to_string(), bytes.to_vec())]))
+        }
+        fn cache_key(&self, name: &str, version: &str) -> String {
+            format!("{name}@{version}")
+        }
+        fn cache_root(&self) -> Result<PathBuf> {
+            Ok(PathBuf::from("fake"))
+        }
+        fn ecosystem_name(&self) -> &'static str {
+            "fake"
+        }
+    }
+
+    fn roots(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(n, s)| ((*n).into(), (*s).into()))
+            .collect()
+    }
+
+    fn pins_of(res: &EcosystemResolution) -> Pins {
+        let mut pins = Pins::new();
+        for p in &res.packages {
+            pins.entry(p.name.clone())
+                .or_default()
+                .insert(p.version.clone(), p.integrity.clone());
+        }
+        pins
+    }
+
+    fn versions_of(res: &EcosystemResolution) -> Vec<(String, String)> {
+        res.packages
+            .iter()
+            .map(|p| (p.name.clone(), p.version.clone()))
+            .collect()
+    }
+
+    fn state_a() -> Fake {
+        let mut fake = Fake::default();
+        fake.add("a", "1.0.0", &[("b", "^1")]);
+        fake.add("b", "1.2.0", &[]);
+        fake
+    }
+
+    #[test]
+    fn locked_resolution_reproduces_the_original_closure_after_the_registry_gained_versions() {
+        let mut fake = state_a();
+        let want = resolve_all(&fake, &roots(&[("a", "^1")])).unwrap();
+        let pins = pins_of(&want);
+        fake.add("a", "1.1.0", &[("b", "^1")]);
+        fake.add("b", "1.3.0", &[]);
+
+        let fresh = resolve_all(&fake, &roots(&[("a", "^1")])).unwrap();
+        assert_eq!(
+            versions_of(&fresh),
+            [("a".into(), "1.1.0".into()), ("b".into(), "1.3.0".into())]
+        );
+
+        let got = resolve_locked(&fake, &roots(&[("a", "^1")]), &pins).unwrap();
+        assert_eq!(versions_of(&got), versions_of(&want));
+        assert_eq!(got.hoisted, want.hoisted);
+        assert_eq!(got.edges, want.edges);
+    }
+
+    #[test]
+    fn locked_download_is_verified_against_the_lock_integrity() {
+        let fake = state_a();
+        let mut pins = pins_of(&resolve_all(&fake, &roots(&[("a", "^1")])).unwrap());
+        pins.get_mut("b")
+            .unwrap()
+            .insert("1.2.0".into(), "tampered".into());
+        let err = resolve_locked(&fake, &roots(&[("a", "^1")]), &pins).unwrap_err();
+        assert!(matches!(err, CloudError::DigestMismatch { .. }), "{err}");
+    }
+
+    #[test]
+    fn locked_root_range_no_pin_satisfies_is_an_error() {
+        let fake = state_a();
+        let pins = pins_of(&resolve_all(&fake, &roots(&[("a", "^1")])).unwrap());
+        let err = resolve_locked(&fake, &roots(&[("a", "^2")]), &pins)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("pins no version") && err.contains("burn install"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn locked_pin_missing_from_the_registry_is_an_error() {
+        let fake = state_a();
+        let mut pins = pins_of(&resolve_all(&fake, &roots(&[("a", "^1")])).unwrap());
+        pins.insert("b".into(), BTreeMap::from([("1.5.0".into(), "x".into())]));
+        let err = resolve_locked(&fake, &roots(&[("a", "^1")]), &pins)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no longer offers"), "{err}");
+    }
+
+    #[test]
+    fn locked_pin_nothing_requires_is_an_error() {
+        let fake = state_a();
+        let mut pins = pins_of(&resolve_all(&fake, &roots(&[("a", "^1")])).unwrap());
+        pins.entry("a".into())
+            .or_default()
+            .insert("0.9.0".into(), "x".into());
+        let err = resolve_locked(&fake, &roots(&[("a", "^1")]), &pins)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no longer needs"), "{err}");
+    }
+
+    #[test]
+    fn locked_empty_roots_with_empty_pins_is_empty_and_with_a_pin_is_an_error() {
+        let fake = state_a();
+        let res = resolve_locked(&fake, &BTreeMap::new(), &Pins::new()).unwrap();
+        assert!(res.packages.is_empty());
+        let pins = Pins::from([(
+            "a".to_string(),
+            BTreeMap::from([("1.0.0".into(), "x".into())]),
+        )]);
+        let err = resolve_locked(&fake, &BTreeMap::new(), &pins)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no longer needs"), "{err}");
+    }
 }

@@ -3,6 +3,15 @@
 All notable changes to afterburner are documented here. This project adheres to
 [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Fixed
+
+- `burn install --locked` installs the npm and gem versions `burn.lock` pins, verifies each
+  download against the integrity the lock recorded, and links npm packages into `node_modules`.
+  Before, it resolved the manifest's ranges again and linked nothing. A lock that no longer
+  matches the manifest is now an error.
+
 ## [0.3.4] - 2026-12-13
 
 ### Performance

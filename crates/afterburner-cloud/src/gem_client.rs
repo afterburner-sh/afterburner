@@ -81,6 +81,16 @@ impl GemClient {
     pub fn resolve_all(&self, roots: &BTreeMap<String, String>) -> Result<GemResolution> {
         ecosystem::resolve_all(self, roots)
     }
+
+    /// Resolve like [`Self::resolve_all`], but install exactly the versions
+    /// `pins` records, verifying each download against the pinned integrity.
+    pub fn resolve_locked(
+        &self,
+        roots: &BTreeMap<String, String>,
+        pins: &ecosystem::Pins,
+    ) -> Result<GemResolution> {
+        ecosystem::resolve_locked(self, roots, pins)
+    }
 }
 
 // ---- EcosystemClient impl --------------------------------------------------
