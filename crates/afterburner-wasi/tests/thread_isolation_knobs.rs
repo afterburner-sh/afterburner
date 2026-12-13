@@ -195,5 +195,48 @@ fn parallel_compilation_and_epoch_ticker_are_independently_attributable() {
              names={:?}",
             thread_names()
         );
+
+        // Zero threads must not mean unbounded: with nothing ticking any
+        // engine, a nested infinite loop under a fuel budget still stops.
+        let spin = wat::parse_str(r#"(module (func (export "spin") (loop (br 0))))"#).unwrap();
+        let bytes = spin
+            .iter()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let spin_id = combustor
+            .ignite(&format!(
+                r#"module.exports = () => {{
+                    const inst = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([{bytes}])));
+                    inst.exports.spin();
+                    return 'unbounded';
+                }};"#
+            ))
+            .unwrap();
+        let fuel_limits = afterburner_core::FuelGauge {
+            fuel: Some(50_000_000),
+            timeout_ms: Some(60_000),
+            ..afterburner_core::FuelGauge::default()
+        };
+        // Run it on a helper thread so a lost bound fails here instead of
+        // hanging the test.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let combustor = std::sync::Arc::new(combustor);
+        let runner = {
+            let combustor = std::sync::Arc::clone(&combustor);
+            std::thread::spawn(move || {
+                let _ = tx.send(combustor.thrust(&spin_id, &serde_json::json!(null), &fuel_limits));
+            })
+        };
+        let err = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("nested infinite loop under a fuel budget did not stop")
+            .unwrap_err();
+        assert!(
+            matches!(err, afterburner_core::AfterburnerError::FuelExhausted),
+            "nested infinite loop under a fuel budget must exhaust it, got {err:?}"
+        );
+        runner.join().unwrap();
+        assert_eq!(thread_count(), after_warmup);
     }
 }

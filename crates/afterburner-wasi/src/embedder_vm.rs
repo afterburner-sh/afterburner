@@ -386,7 +386,13 @@ pub fn shared_epoch_vm_with(nan: NanMode) -> Result<&'static EmbedderVm> {
             afterburner_core::threads::ThreadKind::Background,
             0,
             "afterburner-embedder-epoch-ticker".into(),
-            move || crate::chamber::run_epoch_ticker(&ticker_engine, ticker_clock, || true),
+            move || {
+                crate::chamber::run_epoch_ticker(
+                    std::slice::from_ref(&ticker_engine),
+                    ticker_clock,
+                    || true,
+                )
+            },
         )
         .map_err(|e| format!("spawning epoch ticker: {e}"))?;
         Ok(EmbedderVm {

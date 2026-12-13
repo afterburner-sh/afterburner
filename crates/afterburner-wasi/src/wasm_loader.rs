@@ -203,55 +203,16 @@ impl ResourceLimiter for AggregateLimiter {
     }
 }
 
-/// Coarse-grain fuel charged to the outer `FuelGauge` on each epoch tick
-/// (10 ms) when nested WebAssembly runs under a bounded `FuelGauge::fuel`.
-/// Using epoch callbacks instead of per-basic-block `consume_fuel` keeps tight
-/// nested loops near native speed while still bounding CPU work deterministically.
-const FUEL_PER_EPOCH_TICK: u64 = 10_000_000;
-
-/// Minimum fuel charged per nested WebAssembly call when `FuelGauge::fuel` is
-/// bounded, so tight JS loops invoking short-lived nested exports also drain
-/// the outer fuel budget even when each call completes before an epoch tick.
-const MIN_CALL_FUEL: u64 = 1_000;
-
-/// Per-sub-store data carrying the shared aggregate `ResourceLimiter` and the
-/// coarse-grain fuel accumulated by the epoch deadline callback.
+/// Per-sub-store data carrying the shared aggregate `ResourceLimiter`.
 struct SubStoreData {
     limits: AggregateLimiter,
-    fuel_charged: u64,
 }
 
-/// Per-WASI-sub-store data carrying the WASI preview1 context, the shared
-/// aggregate `ResourceLimiter`, and coarse-grain fuel accumulation.
+/// Per-WASI-sub-store data carrying the WASI preview1 context and the shared
+/// aggregate `ResourceLimiter`.
 struct WasiSubStoreData {
     wasi: afterburner_wasi_host::p1::WasiP1Ctx,
     limits: AggregateLimiter,
-    fuel_charged: u64,
-}
-
-trait HasFuelCharge {
-    fn fuel_charged(&self) -> u64;
-    fn fuel_charged_mut(&mut self) -> &mut u64;
-}
-
-impl HasFuelCharge for SubStoreData {
-    fn fuel_charged(&self) -> u64 {
-        self.fuel_charged
-    }
-
-    fn fuel_charged_mut(&mut self) -> &mut u64 {
-        &mut self.fuel_charged
-    }
-}
-
-impl HasFuelCharge for WasiSubStoreData {
-    fn fuel_charged(&self) -> u64 {
-        self.fuel_charged
-    }
-
-    fn fuel_charged_mut(&mut self) -> &mut u64 {
-        &mut self.fuel_charged
-    }
 }
 
 /// Compiled-module entry kept in the registry. `Module` is a
@@ -306,6 +267,15 @@ pub struct WasmLoader {
     /// drives epochs itself or when constructed standalone.
     epoch_clock: Option<Arc<crate::chamber::EpochClock>>,
     max_memory_bytes: usize,
+    /// `true` when `engine` was built with `consume_fuel`: a fuel budget is
+    /// then enforced exactly, and a call without one runs on `u64::MAX` fuel.
+    metered: bool,
+    /// Tables and counters, created on first use so a loader that never
+    /// runs nested WebAssembly (most per-call loaders) allocates none.
+    state: OnceLock<LoaderState>,
+}
+
+struct LoaderState {
     /// Shared aggregate linear-memory byte counter enforced across every
     /// sub-Store (instances, WASI runs, and standalone memories).
     allocated_memory_bytes: Arc<AtomicUsize>,
@@ -320,7 +290,30 @@ pub struct WasmLoader {
     /// Each one owns its own `Store<SubStoreData>` because wasmtime resources
     /// can't be moved between stores. The JS-side wrapper holds the
     /// id and operates via the per-kind `standalone_*` methods.
-    standalone: Arc<StandaloneRegistry>,
+    standalone: StandaloneRegistry,
+}
+
+impl LoaderState {
+    fn new() -> Self {
+        Self {
+            allocated_memory_bytes: Arc::new(AtomicUsize::new(0)),
+            next_module_id: AtomicU64::new(1),
+            next_instance_id: AtomicU64::new(1),
+            module_count: AtomicUsize::new(0),
+            instance_count: AtomicUsize::new(0),
+            modules: HopscotchMap::new(),
+            instances: HopscotchMap::new(),
+            standalone: StandaloneRegistry {
+                next_id: AtomicU64::new(1),
+                memory_count: AtomicUsize::new(0),
+                table_count: AtomicUsize::new(0),
+                global_count: AtomicUsize::new(0),
+                memories: HopscotchMap::new(),
+                tables: HopscotchMap::new(),
+                globals: HopscotchMap::new(),
+            },
+        }
+    }
 }
 
 struct StandaloneRegistry {
@@ -360,21 +353,23 @@ impl std::fmt::Debug for WasmLoader {
     }
 }
 
-/// Process-global fallback wasmtime Engine used only when `WasmLoader::new` or
-/// `WasmLoader::with_max_memory` is called standalone (outside `WasmCombustor`).
-/// Uses epoch interruption only (no per-basic-block `consume_fuel`) and never
-/// spawns a background thread.
-static SHARED_ENGINE: OnceLock<Engine> = OnceLock::new();
+/// Process-global fallback wasmtime Engines for standalone loaders (built
+/// outside `WasmCombustor`), `[unmetered, metered]`. Neither spawns a
+/// background thread. The unmetered one runs epoch interruption only (no
+/// per-basic-block `consume_fuel`); the metered one backs
+/// [`WasmLoader::metered`].
+static SHARED_ENGINES: [OnceLock<Engine>; 2] = [OnceLock::new(), OnceLock::new()];
 
-fn shared_default_engine() -> Engine {
-    SHARED_ENGINE
+fn shared_default_engine(metered: bool) -> Engine {
+    SHARED_ENGINES[usize::from(metered)]
         .get_or_init(|| {
             let mut cfg = crate::wasm_engine::base_config();
-            // Epoch interruption only (no `consume_fuel`) keeps tight nested
-            // loops near native speed; `wasm_threads(false)` matches
-            // `wasm_engine.rs` so shared memories cannot bypass `ResourceLimiter`
-            // and `memory.atomic.wait` cannot bypass epoch deadlines.
+            // Without `consume_fuel` tight nested loops stay near native
+            // speed; `wasm_threads(false)` matches `wasm_engine.rs` so shared
+            // memories cannot bypass `ResourceLimiter` and
+            // `memory.atomic.wait` cannot bypass epoch deadlines.
             cfg.epoch_interruption(true)
+                .consume_fuel(metered)
                 .cranelift_opt_level(wasmtime::OptLevel::Speed)
                 .wasm_threads(false);
             Engine::new(&cfg).expect("wasmtime engine with base config and epoch interruption")
@@ -382,51 +377,29 @@ fn shared_default_engine() -> Engine {
         .clone()
 }
 
-fn arm_store_budget<T: HasFuelCharge + 'static>(
+/// Arm a nested store for one call. A metered loader enforces `budget.fuel`
+/// exactly through wasmtime fuel; the epoch deadline only carries the
+/// wall-clock timeout. An unmetered loader has no fuel to give, so a fuel
+/// budget it cannot enforce fails loud instead of being dropped.
+fn arm_store_budget<T: 'static>(
     store: &mut Store<T>,
     epoch_clock: Option<&crate::chamber::EpochClock>,
+    metered: bool,
     budget: ExecBudget,
 ) -> Result<()> {
-    *store.data_mut().fuel_charged_mut() = 0;
-
-    if let Some(fuel_budget) = budget.fuel {
-        if fuel_budget == 0 {
-            return Err(AfterburnerError::FuelExhausted);
+    match (metered, budget.fuel) {
+        (true, Some(0)) => return Err(AfterburnerError::FuelExhausted),
+        (true, fuel) => store
+            .set_fuel(fuel.unwrap_or(u64::MAX))
+            .map_err(|e| AfterburnerError::Engine(format!("set_fuel: {e}")))?,
+        (false, Some(_)) => {
+            return Err(AfterburnerError::Engine(
+                "this WebAssembly loader does not meter fuel; build it with WasmLoader::metered to pass a fuel budget".into(),
+            ));
         }
-        let deadline_info = if let Some(deadline) = budget.deadline {
-            let now = Instant::now();
-            let remaining = deadline.saturating_duration_since(now);
-            if remaining.is_zero() {
-                return Err(AfterburnerError::Timeout);
-            }
-            let max_ticks = crate::chamber::deadline_ticks(epoch_clock, remaining, now);
-            Some((deadline, max_ticks))
-        } else {
-            None
-        };
-        let has_clock = epoch_clock.is_some();
-        let mut ticks_seen: u64 = 0;
-        store.set_epoch_deadline(1);
-        store.epoch_deadline_callback(move |mut ctx| {
-            ticks_seen = ticks_seen.saturating_add(1);
-            if let Some((deadline, max_ticks)) = deadline_info
-                && ((has_clock && Instant::now() >= deadline)
-                    || (!has_clock && ticks_seen >= max_ticks))
-            {
-                return Err(Trap::Interrupt.into());
-            }
-            let charged = ctx.data_mut().fuel_charged_mut();
-            *charged = charged.saturating_add(FUEL_PER_EPOCH_TICK);
-            if *charged >= fuel_budget {
-                *charged = fuel_budget;
-                return Err(Trap::OutOfFuel.into());
-            }
-            Ok(wasmtime::UpdateDeadline::Continue(1))
-        });
-        return Ok(());
+        (false, None) => {}
     }
 
-    // No fuel bound: reset to plain trap-on-deadline (zero callback overhead).
     store.epoch_deadline_trap();
     if let Some(deadline) = budget.deadline {
         let now = Instant::now();
@@ -442,11 +415,13 @@ fn arm_store_budget<T: HasFuelCharge + 'static>(
     Ok(())
 }
 
-fn consumed_fuel<T: HasFuelCharge>(store: &Store<T>, budget: ExecBudget) -> u64 {
+/// Exact fuel the call burned: the budget it was armed with minus what is
+/// left. `0` when no fuel budget was set.
+fn consumed_fuel<T>(store: &Store<T>, budget: ExecBudget) -> u64 {
     let Some(limit) = budget.fuel else {
         return 0;
     };
-    store.data().fuel_charged().max(MIN_CALL_FUEL).min(limit)
+    limit.saturating_sub(store.get_fuel().unwrap_or(0))
 }
 
 fn find_trap(e: &wasmtime::Error) -> Option<Trap> {
@@ -485,7 +460,15 @@ impl WasmLoader {
     }
 
     pub fn with_max_memory(memory_bytes: Option<usize>) -> Self {
-        Self::with_engine(shared_default_engine(), None, memory_bytes)
+        Self::with_engine(shared_default_engine(false), None, memory_bytes, false)
+    }
+
+    /// A standalone loader whose calls can carry an [`ExecBudget::fuel`]
+    /// budget, enforced exactly. Loaders from [`Self::new`] and
+    /// [`Self::with_max_memory`] run without fuel accounting (faster tight
+    /// loops) and return an error when handed one.
+    pub fn metered(memory_bytes: Option<usize>) -> Self {
+        Self::with_engine(shared_default_engine(true), None, memory_bytes, true)
     }
 
     /// Construct a `WasmLoader` bound to an existing `Engine` and optional
@@ -496,28 +479,39 @@ impl WasmLoader {
         engine: Engine,
         epoch_clock: Option<Arc<crate::chamber::EpochClock>>,
         memory_bytes: Option<usize>,
+        metered: bool,
     ) -> Self {
         Self {
-            standalone: Arc::new(StandaloneRegistry {
-                next_id: AtomicU64::new(1),
-                memory_count: AtomicUsize::new(0),
-                table_count: AtomicUsize::new(0),
-                global_count: AtomicUsize::new(0),
-                memories: HopscotchMap::new(),
-                tables: HopscotchMap::new(),
-                globals: HopscotchMap::new(),
-            }),
             engine,
             epoch_clock,
             max_memory_bytes: memory_bytes.unwrap_or(DEFAULT_MAX_MEMORY),
-            allocated_memory_bytes: Arc::new(AtomicUsize::new(0)),
-            next_module_id: AtomicU64::new(1),
-            next_instance_id: AtomicU64::new(1),
-            module_count: AtomicUsize::new(0),
-            instance_count: AtomicUsize::new(0),
-            modules: HopscotchMap::new(),
-            instances: HopscotchMap::new(),
+            metered,
+            state: OnceLock::new(),
         }
+    }
+
+    fn state(&self) -> &LoaderState {
+        self.state.get_or_init(LoaderState::new)
+    }
+
+    fn lookup_module(&self, id: ModuleId) -> Option<CompiledModule> {
+        self.state.get()?.modules.get(&id)
+    }
+
+    fn lookup_instance(&self, id: InstanceId) -> Option<Arc<LoadedInstance>> {
+        self.state.get()?.instances.get(&id)
+    }
+
+    fn lookup_standalone_memory(&self, id: u64) -> Option<Arc<PerInstanceLock<StandaloneMemory>>> {
+        self.state.get()?.standalone.memories.get(&id)
+    }
+
+    fn lookup_standalone_table(&self, id: u64) -> Option<Arc<PerInstanceLock<StandaloneTable>>> {
+        self.state.get()?.standalone.tables.get(&id)
+    }
+
+    fn lookup_standalone_global(&self, id: u64) -> Option<Arc<PerInstanceLock<StandaloneGlobal>>> {
+        self.state.get()?.standalone.globals.get(&id)
     }
 
     /// The `Engine` used to compile and execute nested WebAssembly modules.
@@ -528,7 +522,7 @@ impl WasmLoader {
 
     fn new_aggregate_limiter(&self) -> AggregateLimiter {
         AggregateLimiter::new(
-            Arc::clone(&self.allocated_memory_bytes),
+            Arc::clone(&self.state().allocated_memory_bytes),
             self.max_memory_bytes,
         )
     }
@@ -538,7 +532,6 @@ impl WasmLoader {
             &self.engine,
             SubStoreData {
                 limits: self.new_aggregate_limiter(),
-                fuel_charged: 0,
             },
         );
         store.limiter(|s| &mut s.limits);
@@ -549,9 +542,9 @@ impl WasmLoader {
     /// Compile `bytes` into a `Module`. The id stays valid until
     /// the loader drops or `drop_module` runs.
     pub fn compile(&self, bytes: &[u8]) -> Result<ModuleId> {
-        let prev = self.module_count.fetch_add(1, Ordering::AcqRel);
+        let prev = self.state().module_count.fetch_add(1, Ordering::AcqRel);
         if prev >= MAX_MODULES {
-            self.module_count.fetch_sub(1, Ordering::AcqRel);
+            self.state().module_count.fetch_sub(1, Ordering::AcqRel);
             return Err(AfterburnerError::Host(format!(
                 "WebAssembly.compile: max modules ({MAX_MODULES}) exceeded"
             )));
@@ -559,25 +552,29 @@ impl WasmLoader {
         let module = match Module::from_binary(&self.engine, bytes) {
             Ok(m) => m,
             Err(e) => {
-                self.module_count.fetch_sub(1, Ordering::AcqRel);
+                self.state().module_count.fetch_sub(1, Ordering::AcqRel);
                 return Err(AfterburnerError::Host(format!("WebAssembly.compile: {e}")));
             }
         };
-        let id = self.next_module_id.fetch_add(1, Ordering::Relaxed);
-        self.modules.insert(id, CompiledModule { module });
+        let id = self.state().next_module_id.fetch_add(1, Ordering::Relaxed);
+        self.state().modules.insert(id, CompiledModule { module });
         Ok(id)
     }
 
     pub fn drop_module(&self, id: ModuleId) {
-        if self.modules.remove(&id).is_some() {
-            self.module_count.fetch_sub(1, Ordering::AcqRel);
+        if self
+            .state
+            .get()
+            .and_then(|s| s.modules.remove(&id))
+            .is_some()
+        {
+            self.state().module_count.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
     pub fn module_exports(&self, id: ModuleId) -> Result<Vec<ExportInfo>> {
         let entry = self
-            .modules
-            .get(&id)
+            .lookup_module(id)
             .ok_or_else(|| AfterburnerError::Host(format!("WebAssembly: unknown module {id}")))?;
         Ok(entry
             .module
@@ -606,8 +603,7 @@ impl WasmLoader {
 
     pub fn module_imports(&self, id: ModuleId) -> Result<Vec<ImportInfo>> {
         let entry = self
-            .modules
-            .get(&id)
+            .lookup_module(id)
             .ok_or_else(|| AfterburnerError::Host(format!("WebAssembly: unknown module {id}")))?;
         Ok(entry
             .module
@@ -642,7 +638,7 @@ impl WasmLoader {
         module_id: ModuleId,
         budget: ExecBudget,
     ) -> (Result<InstanceId>, u64) {
-        let module_entry = match self.modules.get(&module_id) {
+        let module_entry = match self.lookup_module(module_id) {
             Some(m) => m,
             None => {
                 return (
@@ -653,9 +649,9 @@ impl WasmLoader {
                 );
             }
         };
-        let prev = self.instance_count.fetch_add(1, Ordering::AcqRel);
+        let prev = self.state().instance_count.fetch_add(1, Ordering::AcqRel);
         if prev >= MAX_INSTANCES {
-            self.instance_count.fetch_sub(1, Ordering::AcqRel);
+            self.state().instance_count.fetch_sub(1, Ordering::AcqRel);
             return (
                 Err(AfterburnerError::Host(format!(
                     "WebAssembly.instantiate: max instances ({MAX_INSTANCES}) exceeded"
@@ -665,8 +661,13 @@ impl WasmLoader {
         }
 
         let mut store = self.new_sub_store();
-        if let Err(e) = arm_store_budget(&mut store, self.epoch_clock.as_deref(), budget) {
-            self.instance_count.fetch_sub(1, Ordering::AcqRel);
+        if let Err(e) = arm_store_budget(
+            &mut store,
+            self.epoch_clock.as_deref(),
+            self.metered,
+            budget,
+        ) {
+            self.state().instance_count.fetch_sub(1, Ordering::AcqRel);
             return (Err(e), 0);
         }
 
@@ -675,7 +676,7 @@ impl WasmLoader {
             Ok(inst) => inst,
             Err(e) => {
                 let used = consumed_fuel(&store, budget);
-                self.instance_count.fetch_sub(1, Ordering::AcqRel);
+                self.state().instance_count.fetch_sub(1, Ordering::AcqRel);
                 let classified = classify_sub_error(e, "WebAssembly.instantiate");
                 let err = match classified {
                     AfterburnerError::Host(msg) => AfterburnerError::Host(format!(
@@ -691,19 +692,22 @@ impl WasmLoader {
         };
         let used = consumed_fuel(&store, budget);
 
-        let id = self.next_instance_id.fetch_add(1, Ordering::Relaxed);
+        let id = self
+            .state()
+            .next_instance_id
+            .fetch_add(1, Ordering::Relaxed);
         let loaded = Arc::new(LoadedInstance {
             store: PerInstanceLock::new(StoreState { store }),
             instance,
         });
-        self.instances.insert(id, loaded);
+        self.state().instances.insert(id, loaded);
         (Ok(id), used)
     }
 
     pub fn drop_instance(&self, id: InstanceId) {
-        if let Some(loaded) = self.instances.remove(&id) {
+        if let Some(loaded) = self.state.get().and_then(|s| s.instances.remove(&id)) {
             loaded.store.lock().store.data_mut().limits.release_all();
-            self.instance_count.fetch_sub(1, Ordering::AcqRel);
+            self.state().instance_count.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -727,7 +731,7 @@ impl WasmLoader {
         args: Vec<WasmValue>,
         budget: ExecBudget,
     ) -> (Result<Vec<WasmValue>>, u64) {
-        let inst = match self.instances.get(&instance_id) {
+        let inst = match self.lookup_instance(instance_id) {
             Some(i) => i,
             None => {
                 return (
@@ -775,7 +779,12 @@ impl WasmLoader {
             Err(e) => return (Err(e), 0),
         };
 
-        if let Err(e) = arm_store_budget(&mut state.store, self.epoch_clock.as_deref(), budget) {
+        if let Err(e) = arm_store_budget(
+            &mut state.store,
+            self.epoch_clock.as_deref(),
+            self.metered,
+            budget,
+        ) {
             return (Err(e), 0);
         }
 
@@ -806,7 +815,7 @@ impl WasmLoader {
     /// emscripten / Rust default). Multi-memory modules fail with
     /// a clear error.
     pub fn memory_read(&self, instance_id: InstanceId, offset: u32, len: u32) -> Result<Vec<u8>> {
-        let inst = self.instances.get(&instance_id).ok_or_else(|| {
+        let inst = self.lookup_instance(instance_id).ok_or_else(|| {
             AfterburnerError::Host(format!("WebAssembly: unknown instance {instance_id}"))
         })?;
         let mut state = inst.store.lock();
@@ -831,7 +840,7 @@ impl WasmLoader {
     }
 
     pub fn memory_write(&self, instance_id: InstanceId, offset: u32, bytes: &[u8]) -> Result<()> {
-        let inst = self.instances.get(&instance_id).ok_or_else(|| {
+        let inst = self.lookup_instance(instance_id).ok_or_else(|| {
             AfterburnerError::Host(format!("WebAssembly: unknown instance {instance_id}"))
         })?;
         let mut state = inst.store.lock();
@@ -857,7 +866,7 @@ impl WasmLoader {
     }
 
     pub fn memory_size(&self, instance_id: InstanceId) -> Result<u64> {
-        let inst = self.instances.get(&instance_id).ok_or_else(|| {
+        let inst = self.lookup_instance(instance_id).ok_or_else(|| {
             AfterburnerError::Host(format!("WebAssembly: unknown instance {instance_id}"))
         })?;
         let mut state = inst.store.lock();
@@ -875,7 +884,7 @@ impl WasmLoader {
     /// memory's `maximum` is exceeded). Same contract as the JS
     /// `WebAssembly.Memory.prototype.grow` spec.
     pub fn memory_grow(&self, instance_id: InstanceId, delta_pages: u32) -> Result<i64> {
-        let inst = self.instances.get(&instance_id).ok_or_else(|| {
+        let inst = self.lookup_instance(instance_id).ok_or_else(|| {
             AfterburnerError::Host(format!("WebAssembly: unknown instance {instance_id}"))
         })?;
         let mut state = inst.store.lock();
@@ -895,7 +904,7 @@ impl WasmLoader {
     /// success, an error if the global is immutable or wrong type.
     /// `get` returns the value as a [`WasmValue`].
     pub fn global_get(&self, instance_id: InstanceId, name: &str) -> Result<WasmValue> {
-        let inst = self.instances.get(&instance_id).ok_or_else(|| {
+        let inst = self.lookup_instance(instance_id).ok_or_else(|| {
             AfterburnerError::Host(format!("WebAssembly: unknown instance {instance_id}"))
         })?;
         let mut state = inst.store.lock();
@@ -922,7 +931,7 @@ impl WasmLoader {
     }
 
     pub fn global_set(&self, instance_id: InstanceId, name: &str, value: WasmValue) -> Result<()> {
-        let inst = self.instances.get(&instance_id).ok_or_else(|| {
+        let inst = self.lookup_instance(instance_id).ok_or_else(|| {
             AfterburnerError::Host(format!("WebAssembly: unknown instance {instance_id}"))
         })?;
         let mut state = inst.store.lock();
@@ -942,7 +951,7 @@ impl WasmLoader {
 
     /// Table size (number of slots).
     pub fn table_size(&self, instance_id: InstanceId, name: &str) -> Result<u32> {
-        let inst = self.instances.get(&instance_id).ok_or_else(|| {
+        let inst = self.lookup_instance(instance_id).ok_or_else(|| {
             AfterburnerError::Host(format!("WebAssembly: unknown instance {instance_id}"))
         })?;
         let mut state = inst.store.lock();
@@ -962,7 +971,7 @@ impl WasmLoader {
     /// JS callers compare against the spec's `null` sentinel - we
     /// don't yet expose the func itself.
     pub fn table_get(&self, instance_id: InstanceId, name: &str, index: u32) -> Result<String> {
-        let inst = self.instances.get(&instance_id).ok_or_else(|| {
+        let inst = self.lookup_instance(instance_id).ok_or_else(|| {
             AfterburnerError::Host(format!("WebAssembly: unknown instance {instance_id}"))
         })?;
         let mut state = inst.store.lock();
@@ -990,7 +999,7 @@ impl WasmLoader {
     /// Grow a table by `delta` slots, filling with null. Returns the
     /// previous size, or -1 on failure (e.g. maximum exceeded).
     pub fn table_grow(&self, instance_id: InstanceId, name: &str, delta: u32) -> Result<i64> {
-        let inst = self.instances.get(&instance_id).ok_or_else(|| {
+        let inst = self.lookup_instance(instance_id).ok_or_else(|| {
             AfterburnerError::Host(format!("WebAssembly: unknown instance {instance_id}"))
         })?;
         let mut state = inst.store.lock();
@@ -1045,9 +1054,16 @@ impl WasmLoader {
             .build()
             .map_err(|e| AfterburnerError::Host(format!("Memory::new: {e}")))?;
 
-        let prev = self.standalone.memory_count.fetch_add(1, Ordering::AcqRel);
+        let prev = self
+            .state()
+            .standalone
+            .memory_count
+            .fetch_add(1, Ordering::AcqRel);
         if prev >= MAX_STANDALONE_RESOURCES {
-            self.standalone.memory_count.fetch_sub(1, Ordering::AcqRel);
+            self.state()
+                .standalone
+                .memory_count
+                .fetch_sub(1, Ordering::AcqRel);
             return Err(AfterburnerError::Host(format!(
                 "Memory::new: max standalone memories ({MAX_STANDALONE_RESOURCES}) exceeded"
             )));
@@ -1056,12 +1072,19 @@ impl WasmLoader {
         let memory = match wasmtime::Memory::new(&mut store, ty) {
             Ok(m) => m,
             Err(e) => {
-                self.standalone.memory_count.fetch_sub(1, Ordering::AcqRel);
+                self.state()
+                    .standalone
+                    .memory_count
+                    .fetch_sub(1, Ordering::AcqRel);
                 return Err(classify_sub_error(e, "Memory::new"));
             }
         };
-        let id = self.standalone.next_id.fetch_add(1, Ordering::Relaxed);
-        self.standalone.memories.insert(
+        let id = self
+            .state()
+            .standalone
+            .next_id
+            .fetch_add(1, Ordering::Relaxed);
+        self.state().standalone.memories.insert(
             id,
             Arc::new(PerInstanceLock::new(StandaloneMemory { store, memory })),
         );
@@ -1070,9 +1093,7 @@ impl WasmLoader {
 
     pub fn memory_standalone_size(&self, id: u64) -> Result<u64> {
         let cell = self
-            .standalone
-            .memories
-            .get(&id)
+            .lookup_standalone_memory(id)
             .ok_or_else(|| AfterburnerError::Host(format!("standalone memory {id} unknown")))?;
         let state = cell.lock();
         Ok(state.memory.data(&state.store).len() as u64)
@@ -1080,9 +1101,7 @@ impl WasmLoader {
 
     pub fn memory_standalone_grow(&self, id: u64, delta_pages: u32) -> Result<i64> {
         let cell = self
-            .standalone
-            .memories
-            .get(&id)
+            .lookup_standalone_memory(id)
             .ok_or_else(|| AfterburnerError::Host(format!("standalone memory {id} unknown")))?;
         let mut state = cell.lock();
         // Copy out the wasmtime::Memory handle (it's Copy via
@@ -1099,9 +1118,7 @@ impl WasmLoader {
 
     pub fn memory_standalone_read(&self, id: u64, offset: u32, len: u32) -> Result<Vec<u8>> {
         let cell = self
-            .standalone
-            .memories
-            .get(&id)
+            .lookup_standalone_memory(id)
             .ok_or_else(|| AfterburnerError::Host(format!("standalone memory {id} unknown")))?;
         let state = cell.lock();
         let data = state.memory.data(&state.store);
@@ -1119,9 +1136,7 @@ impl WasmLoader {
 
     pub fn memory_standalone_write(&self, id: u64, offset: u32, bytes: &[u8]) -> Result<()> {
         let cell = self
-            .standalone
-            .memories
-            .get(&id)
+            .lookup_standalone_memory(id)
             .ok_or_else(|| AfterburnerError::Host(format!("standalone memory {id} unknown")))?;
         let mut state = cell.lock();
         let mem = state.memory;
@@ -1140,9 +1155,16 @@ impl WasmLoader {
     }
 
     pub fn memory_standalone_drop(&self, id: u64) {
-        if let Some(cell) = self.standalone.memories.remove(&id) {
+        if let Some(cell) = self
+            .state
+            .get()
+            .and_then(|s| s.standalone.memories.remove(&id))
+        {
             cell.lock().store.data_mut().limits.release_all();
-            self.standalone.memory_count.fetch_sub(1, Ordering::AcqRel);
+            self.state()
+                .standalone
+                .memory_count
+                .fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -1152,9 +1174,16 @@ impl WasmLoader {
         mutable: bool,
         init: WasmValue,
     ) -> Result<u64> {
-        let prev = self.standalone.global_count.fetch_add(1, Ordering::AcqRel);
+        let prev = self
+            .state()
+            .standalone
+            .global_count
+            .fetch_add(1, Ordering::AcqRel);
         if prev >= MAX_STANDALONE_RESOURCES {
-            self.standalone.global_count.fetch_sub(1, Ordering::AcqRel);
+            self.state()
+                .standalone
+                .global_count
+                .fetch_sub(1, Ordering::AcqRel);
             return Err(AfterburnerError::Host(format!(
                 "Global::new: max standalone globals ({MAX_STANDALONE_RESOURCES}) exceeded"
             )));
@@ -1166,7 +1195,10 @@ impl WasmLoader {
             "f32" => ValType::F32,
             "f64" => ValType::F64,
             other => {
-                self.standalone.global_count.fetch_sub(1, Ordering::AcqRel);
+                self.state()
+                    .standalone
+                    .global_count
+                    .fetch_sub(1, Ordering::AcqRel);
                 return Err(AfterburnerError::Host(format!(
                     "Global: unknown value type `{other}`"
                 )));
@@ -1175,7 +1207,10 @@ impl WasmLoader {
         let init_val = match init.coerce(&val_ty) {
             Ok(v) => v,
             Err(e) => {
-                self.standalone.global_count.fetch_sub(1, Ordering::AcqRel);
+                self.state()
+                    .standalone
+                    .global_count
+                    .fetch_sub(1, Ordering::AcqRel);
                 return Err(e);
             }
         };
@@ -1191,12 +1226,19 @@ impl WasmLoader {
         ) {
             Ok(g) => g,
             Err(e) => {
-                self.standalone.global_count.fetch_sub(1, Ordering::AcqRel);
+                self.state()
+                    .standalone
+                    .global_count
+                    .fetch_sub(1, Ordering::AcqRel);
                 return Err(AfterburnerError::Host(format!("Global::new: {e}")));
             }
         };
-        let id = self.standalone.next_id.fetch_add(1, Ordering::Relaxed);
-        self.standalone.globals.insert(
+        let id = self
+            .state()
+            .standalone
+            .next_id
+            .fetch_add(1, Ordering::Relaxed);
+        self.state().standalone.globals.insert(
             id,
             Arc::new(PerInstanceLock::new(StandaloneGlobal { store, global: g })),
         );
@@ -1205,9 +1247,7 @@ impl WasmLoader {
 
     pub fn global_standalone_get(&self, id: u64) -> Result<WasmValue> {
         let cell = self
-            .standalone
-            .globals
-            .get(&id)
+            .lookup_standalone_global(id)
             .ok_or_else(|| AfterburnerError::Host(format!("standalone global {id} unknown")))?;
         let mut state = cell.lock();
         let g = state.global;
@@ -1223,9 +1263,7 @@ impl WasmLoader {
 
     pub fn global_standalone_set(&self, id: u64, value: WasmValue) -> Result<()> {
         let cell = self
-            .standalone
-            .globals
-            .get(&id)
+            .lookup_standalone_global(id)
             .ok_or_else(|| AfterburnerError::Host(format!("standalone global {id} unknown")))?;
         let mut state = cell.lock();
         let g = state.global;
@@ -1236,8 +1274,16 @@ impl WasmLoader {
     }
 
     pub fn global_standalone_drop(&self, id: u64) {
-        if self.standalone.globals.remove(&id).is_some() {
-            self.standalone.global_count.fetch_sub(1, Ordering::AcqRel);
+        if self
+            .state
+            .get()
+            .and_then(|s| s.standalone.globals.remove(&id))
+            .is_some()
+        {
+            self.state()
+                .standalone
+                .global_count
+                .fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -1254,9 +1300,16 @@ impl WasmLoader {
                 "Table::new: maximum ({max}) must be >= initial ({initial})"
             )));
         }
-        let prev = self.standalone.table_count.fetch_add(1, Ordering::AcqRel);
+        let prev = self
+            .state()
+            .standalone
+            .table_count
+            .fetch_add(1, Ordering::AcqRel);
         if prev >= MAX_STANDALONE_RESOURCES {
-            self.standalone.table_count.fetch_sub(1, Ordering::AcqRel);
+            self.state()
+                .standalone
+                .table_count
+                .fetch_sub(1, Ordering::AcqRel);
             return Err(AfterburnerError::Host(format!(
                 "Table::new: max standalone tables ({MAX_STANDALONE_RESOURCES}) exceeded"
             )));
@@ -1266,7 +1319,10 @@ impl WasmLoader {
             "anyfunc" | "funcref" => wasmtime::RefType::FUNCREF,
             "externref" => wasmtime::RefType::EXTERNREF,
             other => {
-                self.standalone.table_count.fetch_sub(1, Ordering::AcqRel);
+                self.state()
+                    .standalone
+                    .table_count
+                    .fetch_sub(1, Ordering::AcqRel);
                 return Err(AfterburnerError::Host(format!(
                     "Table: unknown element type `{other}`"
                 )));
@@ -1279,19 +1335,29 @@ impl WasmLoader {
         let table_ty = match wasmtime::TableType::new(ref_ty, initial, maximum) {
             Ok(ty) => ty,
             Err(e) => {
-                self.standalone.table_count.fetch_sub(1, Ordering::AcqRel);
+                self.state()
+                    .standalone
+                    .table_count
+                    .fetch_sub(1, Ordering::AcqRel);
                 return Err(AfterburnerError::Host(format!("TableType::new: {e}")));
             }
         };
         let t = match wasmtime::Table::new(&mut store, table_ty, init) {
             Ok(t) => t,
             Err(e) => {
-                self.standalone.table_count.fetch_sub(1, Ordering::AcqRel);
+                self.state()
+                    .standalone
+                    .table_count
+                    .fetch_sub(1, Ordering::AcqRel);
                 return Err(AfterburnerError::Host(format!("Table::new: {e}")));
             }
         };
-        let id = self.standalone.next_id.fetch_add(1, Ordering::Relaxed);
-        self.standalone.tables.insert(
+        let id = self
+            .state()
+            .standalone
+            .next_id
+            .fetch_add(1, Ordering::Relaxed);
+        self.state().standalone.tables.insert(
             id,
             Arc::new(PerInstanceLock::new(StandaloneTable { store, table: t })),
         );
@@ -1300,9 +1366,7 @@ impl WasmLoader {
 
     pub fn table_standalone_size(&self, id: u64) -> Result<u32> {
         let cell = self
-            .standalone
-            .tables
-            .get(&id)
+            .lookup_standalone_table(id)
             .ok_or_else(|| AfterburnerError::Host(format!("standalone table {id} unknown")))?;
         let state = cell.lock();
         Ok(state.table.size(&state.store) as u32)
@@ -1310,9 +1374,7 @@ impl WasmLoader {
 
     pub fn table_standalone_grow(&self, id: u64, delta: u32) -> Result<i64> {
         let cell = self
-            .standalone
-            .tables
-            .get(&id)
+            .lookup_standalone_table(id)
             .ok_or_else(|| AfterburnerError::Host(format!("standalone table {id} unknown")))?;
         let mut state = cell.lock();
         let t = state.table;
@@ -1324,8 +1386,16 @@ impl WasmLoader {
     }
 
     pub fn table_standalone_drop(&self, id: u64) {
-        if self.standalone.tables.remove(&id).is_some() {
-            self.standalone.table_count.fetch_sub(1, Ordering::AcqRel);
+        if self
+            .state
+            .get()
+            .and_then(|s| s.standalone.tables.remove(&id))
+            .is_some()
+        {
+            self.state()
+                .standalone
+                .table_count
+                .fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -1354,7 +1424,7 @@ impl WasmLoader {
         use afterburner_wasi_host::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
         use afterburner_wasi_host::{FsPerms, WasiCtxBuilder};
 
-        let module = match self.modules.get(&module_id) {
+        let module = match self.lookup_module(module_id) {
             Some(m) => m,
             None => {
                 return (
@@ -1440,11 +1510,15 @@ impl WasmLoader {
             WasiSubStoreData {
                 wasi,
                 limits: self.new_aggregate_limiter(),
-                fuel_charged: 0,
             },
         );
         store.limiter(|s| &mut s.limits);
-        if let Err(e) = arm_store_budget(&mut store, self.epoch_clock.as_deref(), budget) {
+        if let Err(e) = arm_store_budget(
+            &mut store,
+            self.epoch_clock.as_deref(),
+            self.metered,
+            budget,
+        ) {
             return (Err(e), 0);
         }
         let mut linker = wasmtime::Linker::<WasiSubStoreData>::new(&self.engine);
@@ -1979,5 +2053,52 @@ mod tests {
         assert_eq!(loader.memory_standalone_grow(s1, 1).unwrap(), 1);
         loader.drop_instance(i2);
         loader.memory_standalone_drop(s1);
+    }
+
+    fn spin_instance(loader: &WasmLoader) -> InstanceId {
+        let module = loader
+            .compile(&compile_wat(
+                r#"(module (func (export "spin") (loop (br 0))))"#,
+            ))
+            .unwrap();
+        loader.instantiate(module).unwrap()
+    }
+
+    fn fuel_budget(fuel: u64) -> ExecBudget {
+        ExecBudget {
+            fuel: Some(fuel),
+            deadline: None,
+        }
+    }
+
+    #[test]
+    fn metered_standalone_loader_enforces_a_fuel_budget_exactly() {
+        let loader = WasmLoader::metered(None);
+        let inst = spin_instance(&loader);
+        // Nothing ticks the shared engine, so only fuel can stop the loop.
+        let (res, used) =
+            loader.call_export_with_budget(inst, "spin", vec![], fuel_budget(1_000_000));
+        assert!(
+            matches!(res, Err(AfterburnerError::FuelExhausted)),
+            "got {res:?}"
+        );
+        assert!(
+            (999_000..=1_000_000).contains(&used),
+            "an exhausted budget is reported as spent, got {used}"
+        );
+    }
+
+    #[test]
+    fn unmetered_standalone_loader_rejects_a_fuel_budget() {
+        let loader = WasmLoader::new();
+        let module = loader.compile(&add_wasm()).unwrap();
+        let inst = loader.instantiate(module).unwrap();
+        let args = vec![WasmValue::I32(2), WasmValue::I32(3)];
+        let (res, used) = loader.call_export_with_budget(inst, "add", args, fuel_budget(1_000_000));
+        assert!(
+            matches!(res, Err(AfterburnerError::Engine(_))),
+            "got {res:?}"
+        );
+        assert_eq!(used, 0);
     }
 }

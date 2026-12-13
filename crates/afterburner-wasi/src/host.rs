@@ -353,18 +353,20 @@ impl HostState {
     }
 
     /// Rebind this store's `WasmLoader` to the combustor's governed nested
-    /// engine and epoch clock so nested WebAssembly honors `WasmConfig`
+    /// engine (`metered` when it was built with `consume_fuel`) and epoch clock so nested WebAssembly honors `WasmConfig`
     /// (`spawn_epoch_ticker`, `parallel_compilation`, `ticker_governance`)
     /// without spawning an ungoverned background thread.
     pub(crate) fn configure_wasm_loader(
         &mut self,
         engine: wasmtime::Engine,
         epoch_clock: Option<Arc<crate::chamber::EpochClock>>,
+        metered: bool,
     ) {
         self.wasm_loader = Arc::new(crate::wasm_loader::WasmLoader::with_engine(
             engine,
             epoch_clock,
             self.memory_bytes,
+            metered,
         ));
     }
 
