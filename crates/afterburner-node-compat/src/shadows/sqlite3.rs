@@ -64,8 +64,8 @@ use rusqlite::{
     types::Value as SqlValue,
 };
 use serde_json::{Value as JsonValue, json};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 pub type DbId = i64;
@@ -147,7 +147,9 @@ pub struct RunResult {
 }
 
 pub struct SqliteShadow {
-    conns: HopscotchMap<DbId, ConnHandle>,
+    /// Created on the first open, so a shadow that never opens a database
+    /// allocates no table and drops for free.
+    conns: OnceLock<HopscotchMap<DbId, ConnHandle>>,
     next_id: AtomicI64,
     open_count: AtomicUsize,
 }
@@ -160,11 +162,14 @@ impl Default for SqliteShadow {
 
 impl Drop for SqliteShadow {
     fn drop(&mut self) {
-        let ids: Vec<DbId> = self.conns.iter().map(|(id, _)| id).collect();
+        let Some(conns) = self.conns.get() else {
+            return;
+        };
+        let ids: Vec<DbId> = conns.iter().map(|(id, _)| id).collect();
         // Interrupt every live connection first so any runaway statement
         // aborts before we wait for the worker threads to drain `Close`.
         for id in &ids {
-            if let Some(handle) = self.conns.get(id) {
+            if let Some(handle) = conns.get(id) {
                 handle.interrupt.interrupt();
             }
         }
@@ -183,7 +188,7 @@ impl std::fmt::Debug for SqliteShadow {
 impl SqliteShadow {
     pub fn new() -> Self {
         Self {
-            conns: HopscotchMap::new(),
+            conns: OnceLock::new(),
             // Start at 1 so JS can use `0` as "no database".
             next_id: AtomicI64::new(1),
             open_count: AtomicUsize::new(0),
@@ -258,7 +263,7 @@ impl SqliteShadow {
             self.open_count.fetch_sub(1, Ordering::AcqRel);
             return Err(AfterburnerError::Host(format!("sqlite3 worker spawn: {e}")));
         }
-        self.conns.insert(
+        self.conns.get_or_init(HopscotchMap::new).insert(
             id,
             ConnHandle {
                 cmd_tx: tx,
@@ -316,7 +321,7 @@ impl SqliteShadow {
     }
 
     pub fn close(&self, id: DbId) -> Result<()> {
-        let Some(handle) = self.conns.remove(&id) else {
+        let Some(handle) = self.conns.get().and_then(|c| c.remove(&id)) else {
             return Err(AfterburnerError::Host(format!(
                 "sqlite3.close: unknown db id {id}"
             )));
@@ -334,7 +339,8 @@ impl SqliteShadow {
 
     fn handle(&self, id: DbId) -> Result<ConnHandle> {
         self.conns
-            .get(&id)
+            .get()
+            .and_then(|c| c.get(&id))
             .ok_or_else(|| AfterburnerError::Host(format!("sqlite3: unknown db id {id}")))
     }
 }
