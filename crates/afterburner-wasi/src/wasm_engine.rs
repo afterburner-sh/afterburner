@@ -202,15 +202,14 @@ pub struct WasmConfig {
     /// this axis.
     ///
     /// An embedder that opts out is responsible for calling
-    /// [`WasmCombustor::increment_epoch`] (or ticking
-    /// [`WasmCombustor::engine`], [`WasmCombustor::nested_engine`], and
-    /// [`WasmCombustor::untrusted_engine`])
+    /// [`WasmCombustor::increment_epoch`] (or ticking both
+    /// [`WasmCombustor::engine`], which bounds JS and precompiled modules,
+    /// and [`WasmCombustor::nested_engine`])
     /// periodically itself (from whatever scheduler it already runs - a timer
     /// task on an existing async runtime, for instance), or every `Store`'s
     /// epoch deadline (`FuelGauge::timeout_ms`) never fires and only the fuel
-    /// bound remains. [`WasmCombustor::engine`],
-    /// [`WasmCombustor::nested_engine`], and
-    /// [`WasmCombustor::untrusted_engine`] return `Clone`-able handles for
+    /// bound remains. [`WasmCombustor::engine`] and
+    /// [`WasmCombustor::nested_engine`] return `Clone`-able handles for
     /// exactly this purpose; `Engine::increment_epoch(&self)` takes a shared
     /// reference, so no synchronization is needed to drive them from another
     /// thread. With no ticker of ours there is no backlog to add: a timeout
@@ -347,28 +346,17 @@ const DYN_PLUGIN_NS: &str = "afterburner-plugin-v1";
 const DYN_TARGET: &str = "wasm32-wasip1-dyn";
 
 pub struct WasmCombustor {
-    /// Engine compiling ONLY the trusted first-party QuickJS `PLUGIN_BYTES`
-    /// (with `enable_licm = true` explicitly restored on Wasmtime 51 and the
-    /// pooling allocator). Untrusted user JS executes inside QuickJS's
-    /// bytecode interpreter and cannot craft Wasm CFGs for GHSA-pv4f-cfmc-gph7.
+    /// The one runtime engine (pooling allocation, wasmtime 51's safe
+    /// `enable_licm = false` default): runs the built-in plugin and every
+    /// user module, precompiled or dynamically linked. Only the plugin is
+    /// compiled with LICM on, by a short-lived compile-only engine whose
+    /// output is deserialized here (see `build_plugin_module`).
     engine: Engine,
     /// Separate engine for nested `WebAssembly.*` modules loaded inside a
     /// script: uses epoch interruption only (no per-basic-block `consume_fuel`
     /// overhead) and inherits `WasmConfig::parallel_compilation`,
     /// `spawn_epoch_ticker`, and `ticker_governance`.
     nested_engine: Engine,
-    /// Separate engine for untrusted user `.wasm` modules registered via
-    /// [`Self::register_precompiled`] / [`Self::register_precompiled_deserialize`]
-    /// (both sealed `"wasm32-wasip1"` and dynamically-linked `"wasm32-wasip1-dyn"`).
-    /// Retains Wasmtime 51's safe `enable_licm = false` default under
-    /// `consume_fuel(true)` (GHSA-pv4f-cfmc-gph7 mitigation) and uses on-demand
-    /// allocation so it adds no duplicate pooling virtual-memory reservation.
-    untrusted_engine: Engine,
-    /// Lazily-built plugin `InstancePre` bound to `untrusted_engine` so
-    /// two-instance `"wasm32-wasip1-dyn"` calls can link the package module
-    /// against a plugin instance in the same engine without compiling
-    /// `PLUGIN_BYTES` twice when dyn modules are never used.
-    untrusted_plugin_instance_pre: std::sync::Mutex<Option<Arc<InstancePre<HostState>>>>,
     /// Source store keyed by SHA-256 of the user-facing source. `ignite`
     /// hashes and stashes so `thrust` can locate the original on a
     /// `ScriptNotFound` retry path. The hot path reads from
@@ -451,8 +439,18 @@ impl WasmCombustor {
     pub fn new(config: WasmConfig) -> Result<Self> {
         let engine = build_engine(&config)?;
         let nested_engine = build_nested_engine(&config)?;
-        let untrusted_engine = build_untrusted_engine(&config)?;
-        let instance_pre = build_plugin_instance_pre(&engine)?;
+        let plugin_module = build_plugin_module(&engine, &config)?.0;
+
+        // Build the linker once with every host import resolved, then
+        // pre-instantiate so the per-call path is just `Store::new` +
+        // `instance_pre.instantiate`. Imports never need re-resolution.
+        let mut linker: Linker<HostState> = Linker::new(&engine);
+        add_to_linker_sync(&mut linker, |s: &mut HostState| &mut s.wasi)
+            .map_err(|e| AfterburnerError::Engine(format!("wasi linker: {e}")))?;
+        host_imports::register(&mut linker)?;
+        let instance_pre = linker
+            .instantiate_pre(&plugin_module)
+            .map_err(|e| AfterburnerError::Engine(format!("plugin instantiate_pre: {e}")))?;
 
         let ticker_shutdown = Arc::new(AtomicBool::new(false));
         let epoch_clock = config
@@ -460,11 +458,7 @@ impl WasmCombustor {
             .unwrap_or(true)
             .then(|| Arc::new(chamber::EpochClock::new(std::time::Instant::now())));
         let ticker = if let Some(clock) = epoch_clock.clone() {
-            let engines_for_ticker = [
-                engine.clone(),
-                nested_engine.clone(),
-                untrusted_engine.clone(),
-            ];
+            let engines_for_ticker = [engine.clone(), nested_engine.clone()];
             let shutdown = ticker_shutdown.clone();
             let ticker_name = config
                 .ticker_governance
@@ -490,8 +484,6 @@ impl WasmCombustor {
         Ok(Self {
             engine,
             nested_engine,
-            untrusted_engine,
-            untrusted_plugin_instance_pre: std::sync::Mutex::new(None),
             source_store: HopscotchMap::new(),
             bytecode_cache: HopscotchMap::new(),
             sealed_cache: HopscotchMap::new(),
@@ -504,7 +496,7 @@ impl WasmCombustor {
             dyn_modules_bytes: AtomicUsize::new(0),
             pool_total_instances,
             compile_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            instance_pre,
+            instance_pre: Arc::new(instance_pre),
             state_store,
             host_context: config.host_context,
             transpile_hook: config.transpile_hook,
@@ -512,19 +504,6 @@ impl WasmCombustor {
             ticker,
             epoch_clock,
         })
-    }
-
-    fn untrusted_plugin_instance_pre(&self) -> Result<Arc<InstancePre<HostState>>> {
-        let mut guard = self
-            .untrusted_plugin_instance_pre
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(pre) = guard.as_ref() {
-            return Ok(Arc::clone(pre));
-        }
-        let pre = build_plugin_instance_pre(&self.untrusted_engine)?;
-        *guard = Some(Arc::clone(&pre));
-        Ok(pre)
     }
 
     /// Reserve `bytes` against the configured ledger (if any) under
@@ -677,9 +656,9 @@ impl WasmCombustor {
             });
         }
 
-        // Compile the untrusted user module on `untrusted_engine` (keeping
-        // Wasmtime 51's safe `enable_licm = false` GHSA-pv4f-cfmc-gph7 default).
-        let module = Module::new(&self.untrusted_engine, wasm)
+        // Compile the module native code once (cached by wasmtime's on-disk
+        // cache when `compile_cache_dir` is set).
+        let module = Module::new(&self.engine, wasm)
             .map_err(|e| AfterburnerError::CompileFailed(format!("sealed module compile: {e}")))?;
         let built = self.build_sealed_module(module)?;
 
@@ -760,12 +739,10 @@ impl WasmCombustor {
         }
 
         // Safety: forwarded from this function's own contract - `cwasm`
-        // must be trusted, unmodified `serialize()` output produced for
-        // `untrusted_engine`.
-        let module =
-            unsafe { Module::deserialize(&self.untrusted_engine, cwasm) }.map_err(|e| {
-                AfterburnerError::CompileFailed(format!("sealed module deserialize: {e}"))
-            })?;
+        // must be trusted, unmodified `serialize()` output.
+        let module = unsafe { Module::deserialize(&self.engine, cwasm) }.map_err(|e| {
+            AfterburnerError::CompileFailed(format!("sealed module deserialize: {e}"))
+        })?;
         let built = self.build_sealed_module(module)?;
 
         let bytes = cwasm.len();
@@ -826,7 +803,7 @@ impl WasmCombustor {
     /// deserialize path ([`Self::register_precompiled_deserialize`]) so
     /// the two can never drift apart.
     fn build_sealed_module(&self, module: Module) -> Result<Arc<SealedModule>> {
-        let mut wasi_linker: Linker<HostState> = Linker::new(&self.untrusted_engine);
+        let mut wasi_linker: Linker<HostState> = Linker::new(&self.engine);
         add_to_linker_sync(&mut wasi_linker, |s: &mut HostState| &mut s.wasi)
             .map_err(|e| AfterburnerError::Engine(format!("sealed wasi linker: {e}")))?;
         // Wire outbound HTTP so sealed WASI guests can call
@@ -868,7 +845,7 @@ impl WasmCombustor {
         // the plugin instance (which provides those exports) is live only
         // inside a per-call Store. Per-call linking costs three Linker::define
         // calls (three export slots) - negligible compared to plugin startup.
-        let module = Module::new(&self.untrusted_engine, wasm)
+        let module = Module::new(&self.engine, wasm)
             .map_err(|e| AfterburnerError::CompileFailed(format!("dyn module compile: {e}")))?;
 
         let bytes = wasm.len();
@@ -903,9 +880,8 @@ impl WasmCombustor {
         }
 
         // Safety: forwarded from this function's own contract - `cwasm`
-        // must be trusted, unmodified `serialize()` output produced for
-        // `untrusted_engine`.
-        let module = unsafe { Module::deserialize(&self.untrusted_engine, cwasm) }
+        // must be trusted, unmodified `serialize()` output.
+        let module = unsafe { Module::deserialize(&self.engine, cwasm) }
             .map_err(|e| AfterburnerError::CompileFailed(format!("dyn module deserialize: {e}")))?;
 
         let bytes = cwasm.len();
@@ -974,7 +950,7 @@ impl WasmCombustor {
         );
 
         let mut store = chamber::fire(
-            &self.untrusted_engine,
+            &self.engine,
             &self.nested_engine,
             self.epoch_clock.as_ref(),
             &sealed.instance_pre,
@@ -1025,25 +1001,24 @@ impl WasmCombustor {
             self.host_context.clone(),
         );
 
-        let plugin_pre = self.untrusted_plugin_instance_pre()?;
         let mut store = chamber::prepare_store(
-            &self.untrusted_engine,
+            &self.engine,
             &self.nested_engine,
             self.epoch_clock.as_ref(),
             state,
             limits,
         )?;
 
-        // Instance 1: the shared plugin bound to `untrusted_engine` so the
-        // untrusted package module links in the same engine/store while
-        // keeping Wasmtime 51's safe `enable_licm = false` mitigation.
-        let plugin_instance = plugin_pre
+        // Instance 1: the shared plugin. Its `afterburner:host` imports were
+        // resolved at `WasmCombustor::new` and are part of `self.instance_pre`.
+        let plugin_instance = self
+            .instance_pre
             .instantiate(&mut store)
             .map_err(|e| AfterburnerError::Engine(format!("dyn plugin instantiate: {e}")))?;
 
         // Instance 2: the package module. Build a minimal linker that exposes
         // the plugin instance's exports under `afterburner-plugin-v1`.
-        let mut pkg_linker: Linker<HostState> = Linker::new(&self.untrusted_engine);
+        let mut pkg_linker: Linker<HostState> = Linker::new(&self.engine);
         pkg_linker
             .instance(&mut store, DYN_PLUGIN_NS, plugin_instance)
             .map_err(|e| AfterburnerError::Engine(format!("dyn pkg linker: {e}")))?;
@@ -1175,36 +1150,27 @@ impl WasmCombustor {
         })
     }
 
-    /// Shared engine - DaemonRuntime::instantiate uses this when the
-    /// CLI constructs the daemon from combustor internals.
+    /// Shared runtime engine - DaemonRuntime::instantiate uses this when the
+    /// CLI constructs the daemon from combustor internals. Ticking it bounds
+    /// JS and precompiled modules.
     pub fn engine(&self) -> &Engine {
         &self.engine
     }
 
     /// Engine backing nested `WebAssembly.*` modules loaded by scripts.
     /// Embedders using `WasmConfig::spawn_epoch_ticker = Some(false)` can
-    /// clone this alongside [`Self::engine`] and [`Self::untrusted_engine`]
-    /// (or call [`Self::increment_epoch`]) to drive timeouts across all
-    /// engines.
+    /// clone this alongside [`Self::engine`] (or call [`Self::increment_epoch`])
+    /// to drive timeouts on both primary and nested WebAssembly execution.
     pub fn nested_engine(&self) -> &Engine {
         &self.nested_engine
     }
 
-    /// Engine backing untrusted user `.wasm` modules registered via
-    /// [`Self::register_precompiled`] / [`Self::register_precompiled_deserialize`].
-    /// Retains Wasmtime 51's safe `enable_licm = false` default under
-    /// `consume_fuel(true)` (GHSA-pv4f-cfmc-gph7).
-    pub fn untrusted_engine(&self) -> &Engine {
-        &self.untrusted_engine
-    }
-
-    /// Advance the epoch on the primary plugin engine, the nested WebAssembly
-    /// engine, and the untrusted precompiled-module engine. Intended for
-    /// embedders that set `WasmConfig::spawn_epoch_ticker = Some(false)`.
+    /// Advance the epoch on both the runtime engine (JS and precompiled
+    /// modules) and the nested WebAssembly engine. Intended for embedders that set
+    /// `WasmConfig::spawn_epoch_ticker = Some(false)`.
     pub fn increment_epoch(&self) {
         self.engine.increment_epoch();
         self.nested_engine.increment_epoch();
-        self.untrusted_engine.increment_epoch();
     }
 
     /// Pre-resolved plugin instance - shared between thrust + daemon.
@@ -1624,20 +1590,6 @@ fn base_metered_config(wasm_config: &WasmConfig) -> Config {
 fn build_engine(wasm_config: &WasmConfig) -> Result<Engine> {
     let mut config = base_metered_config(wasm_config);
 
-    // SAFETY & SECURITY (GHSA-pv4f-cfmc-gph7):
-    // Wasmtime 50.0.4+ disables Cranelift LICM (`enable_licm = false`) whenever
-    // `consume_fuel(true)` is enabled to prevent untrusted Wasm modules from
-    // crafting loop CFGs that hoist unmetered work out of untaken loop blocks.
-    // This engine compiles ONLY the trusted first-party built-in QuickJS
-    // `PLUGIN_BYTES` (untrusted user JS executes inside QuickJS's bytecode
-    // interpreter and cannot craft Wasm CFGs). Re-enabling `enable_licm` here
-    // avoids a 4-9% CPU-bound regression on QuickJS dispatch, while all
-    // untrusted user `.wasm` (`untrusted_engine`, `nested_engine`,
-    // `EmbedderVm`, `WasmLoader`) keeps Wasmtime 51's safe default.
-    unsafe {
-        config.cranelift_flag_set("enable_licm", "true");
-    }
-
     let total_instances = wasm_config
         .pool_total_instances
         .unwrap_or(POOL_TOTAL_MEMORIES);
@@ -1659,34 +1611,23 @@ fn build_engine(wasm_config: &WasmConfig) -> Result<Engine> {
     Engine::new(&config).map_err(|e| AfterburnerError::Engine(format!("engine init: {e}")))
 }
 
-/// Build the untrusted user `.wasm` engine paired with a [`WasmCombustor`]
-/// for [`WasmCombustor::register_precompiled`] / `register_dyn`.
-///
-/// Shares [`base_metered_config`] (`consume_fuel(true)`, `epoch_interruption`,
-/// `parallel_compilation`, `wasm_threads(false)`, optional `compile_cache_dir`)
-/// while intentionally omitting `enable_licm = true` so Wasmtime 51's safe
-/// `enable_licm = false` mitigation for GHSA-pv4f-cfmc-gph7 stays active on
-/// all untrusted user WebAssembly modules. Uses on-demand allocation so it
-/// does not duplicate the plugin engine's pooling virtual-memory reservation.
-fn build_untrusted_engine(wasm_config: &WasmConfig) -> Result<Engine> {
-    let config = base_metered_config(wasm_config);
+/// Short-lived compile-only engine for the built-in plugin: the runtime
+/// engine's metered config (same tunables, so its output deserializes into
+/// the runtime engine) with LICM on, and no pooling reservation.
+fn build_plugin_compile_engine(wasm_config: &WasmConfig) -> Result<Engine> {
+    let mut config = base_metered_config(wasm_config);
+    // SAFETY & SECURITY (GHSA-pv4f-cfmc-gph7): wasmtime 50.0.4+ turns Cranelift
+    // LICM off under `consume_fuel(true)` so untrusted wasm cannot craft loop
+    // CFGs that hoist unmetered work out of untaken blocks. This engine
+    // compiles ONLY the first-party QuickJS `PLUGIN_BYTES`, where untrusted
+    // user JS runs inside the bytecode interpreter and cannot shape wasm CFGs;
+    // LICM recovers a 5-9% regression on interpreter dispatch. The runtime
+    // engine and every user module keep wasmtime's safe default.
+    unsafe {
+        config.cranelift_flag_set("enable_licm", "true");
+    }
     Engine::new(&config)
-        .map_err(|e| AfterburnerError::Engine(format!("untrusted engine init: {e}")))
-}
-
-fn build_plugin_instance_pre(engine: &Engine) -> Result<Arc<InstancePre<HostState>>> {
-    let plugin_module = build_plugin_module(engine)?;
-    // Build the linker once with every host import resolved, then
-    // pre-instantiate so the per-call path is just `Store::new` +
-    // `instance_pre.instantiate`. Imports never need re-resolution.
-    let mut linker: Linker<HostState> = Linker::new(engine);
-    add_to_linker_sync(&mut linker, |s: &mut HostState| &mut s.wasi)
-        .map_err(|e| AfterburnerError::Engine(format!("wasi linker: {e}")))?;
-    host_imports::register(&mut linker)?;
-    let instance_pre = linker
-        .instantiate_pre(&plugin_module)
-        .map_err(|e| AfterburnerError::Engine(format!("plugin instantiate_pre: {e}")))?;
-    Ok(Arc::new(instance_pre))
+        .map_err(|e| AfterburnerError::Engine(format!("plugin compile engine init: {e}")))
 }
 
 /// Build the nested `WebAssembly.*` engine paired with a [`WasmCombustor`].
@@ -1729,7 +1670,10 @@ fn build_nested_engine(wasm_config: &WasmConfig) -> Result<Engine> {
 /// blob and returns a clean `Err` for any version / config mismatch or
 /// corruption, so a bad cache entry falls back to a cold compile rather
 /// than misbehaving.
-fn build_plugin_module(engine: &Engine) -> Result<Module> {
+///
+/// Returns the module and whether it carries the LICM-compiled plugin
+/// (false only on the fallback after a deserialize mismatch).
+fn build_plugin_module(engine: &Engine, wasm_config: &WasmConfig) -> Result<(Module, bool)> {
     let cache_path = plugin_cwasm_cache_path(engine);
 
     // Fast path: a previously-written cache entry. Read the whole file
@@ -1738,13 +1682,14 @@ fn build_plugin_module(engine: &Engine) -> Result<Module> {
     if let Some(path) = &cache_path
         && let Ok(bytes) = std::fs::read(path)
     {
-        // Safety: the bytes were produced by `Module::serialize` from a
-        // wasmtime build of this same `burn` binary. `deserialize`
+        // Safety: the file lives in a private 0700 per-uid directory and
+        // was written by a build with this plugin and this runtime engine
+        // configuration (both are in its name). `deserialize`
         // additionally validates the embedded compatibility header and
         // returns `Err` (never UB) for any mismatch or corruption, so a
         // stale or partial file degrades to the cold-compile path below.
         match unsafe { Module::deserialize(engine, &bytes) } {
-            Ok(module) => return Ok(module),
+            Ok(module) => return Ok((module, true)),
             Err(e) => ab_event!(
                 Level::Debug,
                 "wasm.plugin.cwasm_cache_miss",
@@ -1754,17 +1699,33 @@ fn build_plugin_module(engine: &Engine) -> Result<Module> {
         }
     }
 
-    // Cold path: cranelift-compile the plugin, then best-effort publish
-    // the native artifact for sibling / future processes (typically the
-    // cluster workers this parent is about to fork).
-    let module = Module::new(engine, PLUGIN_BYTES)
+    // Cold path: compile with LICM on a throwaway engine and load the
+    // result into the runtime engine (wasmtime treats `enable_licm` as
+    // compatible). Only an artifact the runtime engine accepted is published
+    // (best-effort) for sibling / future processes, typically the cluster
+    // workers this parent is about to fork.
+    let serialized = build_plugin_compile_engine(wasm_config)?
+        .precompile_module(PLUGIN_BYTES)
         .map_err(|e| AfterburnerError::Engine(format!("plugin module: {e}")))?;
-    if let Some(path) = &cache_path
-        && let Ok(serialized) = module.serialize()
-    {
-        publish_cwasm_cache(path, &serialized);
+    // Safety: `serialized` was just produced in-process by `precompile_module`.
+    match unsafe { Module::deserialize(engine, &serialized) } {
+        Ok(module) => {
+            if let Some(path) = &cache_path {
+                publish_cwasm_cache(path, &serialized);
+            }
+            Ok((module, true))
+        }
+        Err(e) => {
+            ab_event!(
+                Level::Warn,
+                "wasm.plugin.licm_unavailable",
+                "error" => e.to_string(),
+            );
+            Module::new(engine, PLUGIN_BYTES)
+                .map(|module| (module, false))
+                .map_err(|e| AfterburnerError::Engine(format!("plugin module: {e}")))
+        }
     }
-    Ok(module)
 }
 
 /// Content-addressed path for the cached native plugin module, or
@@ -1783,7 +1744,8 @@ fn build_plugin_module(engine: &Engine) -> Result<Module> {
 /// the cache) and `Engine::precompile_compatibility_hash` (so any change
 /// to the engine `Config` or wasmtime version relocates it too), making
 /// every entry self-validating by name; an incompatible entry is never
-/// even read.
+/// even read. The `-licm` tag keeps the LICM-compiled artifact apart from
+/// any file an older build wrote under the same runtime-engine hash.
 fn plugin_cwasm_cache_path(engine: &Engine) -> Option<std::path::PathBuf> {
     let dir = private_cache_dir()?;
     let plugin_hash = sha256(PLUGIN_BYTES);
@@ -1791,7 +1753,7 @@ fn plugin_cwasm_cache_path(engine: &Engine) -> Option<std::path::PathBuf> {
     // 16 hex chars of plugin hash + the engine compat token keep the
     // name short while staying collision-free in practice.
     let name = format!(
-        "plugin-{}-{:016x}.cwasm",
+        "plugin-{}-{:016x}-licm.cwasm",
         hex8(&plugin_hash),
         fold_compat_hash(compat),
     );
@@ -2944,58 +2906,99 @@ mod tests {
         assert!(matches!(err, AfterburnerError::ScriptNotFound));
     }
 
-    /// Security + perf isolation proof for GHSA-pv4f-cfmc-gph7:
-    /// `WasmCombustor`'s trusted plugin engine (`engine()`, `enable_licm = true`)
-    /// and its untrusted user-WASM engine (`untrusted_engine()`, Wasmtime 51's
-    /// safe `enable_licm = false` default) must have distinct
-    /// `precompile_compatibility_hash()` values, and modules registered via
-    /// `register_precompiled` / `register_dyn` must be compiled for
-    /// `untrusted_engine` (never `engine`).
     #[test]
-    fn trusted_plugin_and_untrusted_engines_isolate_licm_and_precompiled_modules() {
+    fn precompiled_modules_use_the_runtime_engine() {
         let c = make_combustor();
-        assert_ne!(
-            fold_compat_hash(c.engine().precompile_compatibility_hash()),
-            fold_compat_hash(c.untrusted_engine().precompile_compatibility_hash()),
-            "trusted plugin engine (enable_licm=true) and untrusted engine (enable_licm=false) \
-             must have distinct precompile compatibility hashes"
-        );
-
         let sealed_id = c
             .register_precompiled(SERIALIZE_ROUNDTRIP_WAT.as_bytes(), "wasm32-wasip1")
             .unwrap();
         let sealed_mod = c.sealed_cache.get(&sealed_id.hash).unwrap();
-        assert!(
-            Engine::same(
-                sealed_mod.instance_pre.module().engine(),
-                c.untrusted_engine()
-            ),
-            "sealed module must be compiled on untrusted_engine (enable_licm=false)"
-        );
-        assert!(
-            !Engine::same(sealed_mod.instance_pre.module().engine(), c.engine()),
-            "sealed module must not be compiled on trusted plugin engine (enable_licm=true)"
-        );
-
+        assert!(Engine::same(
+            sealed_mod.instance_pre.module().engine(),
+            c.engine()
+        ));
         let dyn_id = c
             .register_precompiled(SERIALIZE_ROUNDTRIP_WAT.as_bytes(), DYN_TARGET)
             .unwrap();
         let dyn_mod = c.dyn_cache.get(&dyn_id.hash).unwrap();
+        assert!(Engine::same(dyn_mod.module.engine(), c.engine()));
+    }
+
+    #[test]
+    fn plugin_is_precompiled_with_licm_and_loads_into_the_runtime_engine() {
+        let cfg = WasmConfig::default();
+        let runtime = build_engine(&cfg).unwrap();
+        let compile = build_plugin_compile_engine(&cfg).unwrap();
+        assert_ne!(
+            fold_compat_hash(runtime.precompile_compatibility_hash()),
+            fold_compat_hash(compile.precompile_compatibility_hash()),
+            "enable_licm must be set on the compile engine only"
+        );
+
+        let bytes = compile
+            .precompile_module(br#"(module (func (export "f") (result i32) (i32.const 7)))"#)
+            .unwrap();
+        // Safety: bytes were just produced by `precompile_module`.
+        let module = unsafe { Module::deserialize(&runtime, &bytes) }.unwrap();
+        let mut store = wasmtime::Store::new(&runtime, ());
+        store.set_fuel(1_000_000).unwrap();
+        store.set_epoch_deadline(1_000);
+        let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+        let f = instance.get_typed_func::<(), i32>(&mut store, "f").unwrap();
+        assert_eq!(f.call(&mut store, ()).unwrap(), 7);
+
+        let (_, licm) = build_plugin_module(&runtime, &cfg).unwrap();
+        assert!(licm, "plugin build fell back to the non-LICM compile");
+    }
+
+    #[test]
+    fn engine_only_ticks_bound_precompiled_timeouts() {
+        let c = WasmCombustor::new(WasmConfig {
+            spawn_epoch_ticker: Some(false),
+            ..WasmConfig::default()
+        })
+        .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let ticker = {
+            let engine = c.engine().clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    engine.increment_epoch();
+                }
+            })
+        };
+        let id = c
+            .register_precompiled(
+                br#"(module (memory (export "memory") 1) (func (export "_start") (loop (br 0))))"#,
+                "wasm32-wasip1",
+            )
+            .unwrap();
+        let gauge = FuelGauge {
+            fuel: Some(u64::MAX / 4),
+            timeout_ms: Some(300),
+            ..FuelGauge::unlimited()
+        };
+        let started = std::time::Instant::now();
+        let res = c.thrust(&id, &json!({}), &gauge);
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        ticker.join().unwrap();
         assert!(
-            Engine::same(dyn_mod.module.engine(), c.untrusted_engine()),
-            "dyn module must be compiled on untrusted_engine (enable_licm=false)"
+            matches!(res, Err(AfterburnerError::Timeout)),
+            "expected Timeout, got {res:?}"
         );
         assert!(
-            !Engine::same(dyn_mod.module.engine(), c.engine()),
-            "dyn module must not be compiled on trusted plugin engine (enable_licm=true)"
+            elapsed < std::time::Duration::from_secs(3),
+            "took {elapsed:?}"
         );
     }
 
-    /// Embedder-driven epoch proof: when `spawn_epoch_ticker = Some(false)`,
-    /// a single `WasmCombustor::increment_epoch()` call must advance the epoch
-    /// on all three engines (`engine`, `nested_engine`, and `untrusted_engine`).
+    /// With `spawn_epoch_ticker = Some(false)`, one `increment_epoch()` call
+    /// must advance the epoch on both the runtime and the nested engine.
     #[test]
-    fn increment_epoch_ticks_plugin_nested_and_untrusted_engines() {
+    fn increment_epoch_ticks_every_engine() {
         let c = WasmCombustor::new(WasmConfig {
             spawn_epoch_ticker: Some(false),
             ..WasmConfig::default()
@@ -3003,10 +3006,9 @@ mod tests {
         .unwrap();
 
         let probe_wat = r#"(module (func (export "f") (result i32) (i32.const 7)))"#;
-        let engines: [(&str, &Engine, bool); 3] = [
+        let engines: [(&str, &Engine, bool); 2] = [
             ("engine", c.engine(), true),
             ("nested_engine", c.nested_engine(), false),
-            ("untrusted_engine", c.untrusted_engine(), true),
         ];
 
         let mut stores_and_funcs = Vec::new();
@@ -3028,8 +3030,6 @@ mod tests {
             stores_and_funcs.push((name, store, func));
         }
 
-        // One call to `increment_epoch()` must push all three engines to
-        // epoch 1, hitting every store's deadline of 1.
         c.increment_epoch();
 
         for (name, mut store, func) in stores_and_funcs {

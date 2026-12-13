@@ -13,10 +13,13 @@ All notable changes to afterburner are documented here. This project adheres to
 - Separate `Manifold::worker` from `Manifold::child_process` so `--allow-worker` no longer
   implies `child_process.execSync`.
 - Upgrade Wasmtime from `49` to `51` (`51.0.1`), picking up the upstream GHSA-pv4f-cfmc-gph7
-  fuel-amplification mitigation (`enable_licm = false` under `consume_fuel(true)`) on all
-  untrusted `.wasm` compilation (`WasmCombustor::untrusted_engine`, `nested_engine`,
-  `EmbedderVm`, `WasmLoader`). The trusted first-party built-in QuickJS plugin engine keeps
-  `enable_licm = true` (recovering and beating Wasmtime 49 guest throughput).
+  fuel-amplification mitigation (`enable_licm = false` under `consume_fuel(true)`). A
+  `WasmCombustor` has one runtime engine; everything compiled at runtime (user `.wasm`,
+  `register_precompiled`, `register_dyn`, nested modules, `EmbedderVm`, `WasmLoader`) keeps
+  the Wasmtime 51 default. Only the built-in first-party QuickJS plugin is precompiled with
+  `enable_licm = true` (by a short-lived compile-only engine, then loaded into the runtime
+  engine), recovering Wasmtime 49 guest throughput. `engine().increment_epoch()` keeps
+  bounding JS and precompiled modules.
 
 ### Changed
 
@@ -43,9 +46,6 @@ All notable changes to afterburner are documented here. This project adheres to
   49 (`.cwasm` files in on-disk AOT caches, including `WasmCombustor::serialize_module` /
   `register_precompiled_deserialize` and the plugin `.cwasm` cache) are rejected by Wasmtime
   51, so embedders with an on-disk compile cache pay a one-time cold recompile on upgrade.
-  `WasmCombustor::register_precompiled` and `register_dyn` now compile and deserialize on a
-  dedicated `untrusted_engine()` driven by the same governed epoch ticker and
-  `WasmCombustor::increment_epoch()`.
 
 ## [0.3.3] - 2026-11-17
 
