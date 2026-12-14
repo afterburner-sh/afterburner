@@ -54,10 +54,6 @@ use wasmtime::{
     PoolingAllocationConfig, Trap,
 };
 
-/// The custom plugin binary (Wizer-preinitialized), committed to the
-/// repo and baked into the host crate at compile time.
-const PLUGIN_BYTES: &[u8] = include_bytes!("../plugin/afterburner_plugin.wasm");
-
 // Result capture is ceiling-bounded per call via
 // `FuelGauge::output_ceiling()` (default 64 MiB) - there is no fixed
 // stdout buffer anymore. The old 1 MiB `STDOUT_CAPACITY` gave results
@@ -1650,7 +1646,7 @@ fn build_plugin_compile_engine(wasm_config: &WasmConfig) -> Result<Engine> {
     // SAFETY & SECURITY (GHSA-pv4f-cfmc-gph7): wasmtime 50.0.4+ turns Cranelift
     // LICM off under `consume_fuel(true)` so untrusted wasm cannot craft loop
     // CFGs that hoist unmetered work out of untaken blocks. This engine
-    // compiles ONLY the first-party QuickJS `PLUGIN_BYTES`, where untrusted
+    // compiles ONLY the first-party QuickJS `AFTERBURNER_PLUGIN_BYTES`, where untrusted
     // user JS runs inside the bytecode interpreter and cannot shape wasm CFGs;
     // LICM recovers a 5-9% regression on interpreter dispatch. The runtime
     // engine and every user module keep wasmtime's safe default.
@@ -1762,7 +1758,7 @@ fn build_plugin_module(engine: &Engine, wasm_config: &WasmConfig) -> Result<(Mod
     // (best-effort) for sibling / future processes, typically the cluster
     // workers this parent is about to fork.
     let serialized = build_plugin_compile_engine(wasm_config)?
-        .precompile_module(PLUGIN_BYTES)
+        .precompile_module(crate::AFTERBURNER_PLUGIN_BYTES)
         .map_err(|e| AfterburnerError::Engine(format!("plugin module: {e}")))?;
     // Safety: `serialized` was just produced in-process by `precompile_module`.
     match unsafe { Module::deserialize(engine, &serialized) } {
@@ -1778,7 +1774,7 @@ fn build_plugin_module(engine: &Engine, wasm_config: &WasmConfig) -> Result<(Mod
                 "wasm.plugin.licm_unavailable",
                 "error" => e.to_string(),
             );
-            Module::new(engine, PLUGIN_BYTES)
+            Module::new(engine, crate::AFTERBURNER_PLUGIN_BYTES)
                 .map(|module| (module, false))
                 .map_err(|e| AfterburnerError::Engine(format!("plugin module: {e}")))
         }
@@ -1805,7 +1801,7 @@ fn build_plugin_module(engine: &Engine, wasm_config: &WasmConfig) -> Result<(Mod
 /// any file an older build wrote under the same runtime-engine hash.
 fn plugin_cwasm_cache_path(engine: &Engine) -> Option<std::path::PathBuf> {
     let dir = private_cache_dir()?;
-    let plugin_hash = sha256(PLUGIN_BYTES);
+    let plugin_hash = sha256(crate::AFTERBURNER_PLUGIN_BYTES);
     let compat = engine.precompile_compatibility_hash();
     // 16 hex chars of plugin hash + the engine compat token keep the
     // name short while staying collision-free in practice.
