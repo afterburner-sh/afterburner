@@ -79,7 +79,6 @@ fn exnref_engine_cfg() -> Config {
         .cranelift_nan_canonicalization(true)
         .wasm_relaxed_simd(true)
         .relaxed_simd_deterministic(true)
-        .wasm_threads(false)
         .consume_fuel(true)
         .wasm_function_references(true)
         .wasm_gc(true)

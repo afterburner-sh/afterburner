@@ -165,16 +165,9 @@ wasmtime = { version = "51", default-features = false, features = [
     "runtime",
     "std",
     "cranelift",
-    "cache",
     "pooling-allocator",
     "gc",
-    "gc-drc",
     "gc-copying",
-    "gc-null",
-    "parallel-compilation",
-    "threads",
-    "backtrace",
-    "anyhow",
 ] }
 anyhow = "1"
 

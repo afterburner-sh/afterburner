@@ -107,7 +107,6 @@ fn exnref_engine_cfg() -> Config {
         .cranelift_nan_canonicalization(true)
         .wasm_relaxed_simd(true)
         .relaxed_simd_deterministic(true)
-        .wasm_threads(false)
         .consume_fuel(true)
         // New exceptions proposal (try_table / throw_ref / exnref). Requires
         // function-references + GC as the exnref type depends on them.

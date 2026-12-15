@@ -41,8 +41,11 @@
 
 use crate::emscripten_fs::InMemFs;
 use crate::emscripten_sidemodule::SideModuleRegistry;
+#[cfg(feature = "compile-cache")]
+use afterburner_core::ab_event;
+#[cfg(feature = "compile-cache")]
 use afterburner_core::log::Level;
-use afterburner_core::{AfterburnerError, Result, ab_event};
+use afterburner_core::{AfterburnerError, Result};
 use afterburner_wasi_host::p1::{WasiP1Ctx, add_to_linker_sync};
 use afterburner_wasi_host::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use afterburner_wasi_host::{FsPerms, I32Exit, WasiCtxBuilder};
@@ -298,10 +301,10 @@ fn deterministic_config(nan: NanMode) -> Config {
         .wasm_relaxed_simd(true)
         .relaxed_simd_deterministic(true)
         // Threads + shared memory allow cross-instance communication that
-        // breaks determinism. Disable both at the engine level so any module
-        // that declares a shared memory or uses thread-local atomics fails at
-        // compile time, not silently.
-        .wasm_threads(false)
+        // breaks determinism. Wasmtime's `threads` Cargo feature is disabled at
+        // compile time, so any module that declares a shared memory or uses
+        // thread atomics fails at compile time without linking the threads
+        // runtime.
         // Fuel metering: every Wasm instruction decrements a per-Store
         // counter. When the counter reaches zero the next instruction traps
         // with `OutOfFuel`.
@@ -413,6 +416,7 @@ pub fn shared_epoch_vm_with(nan: NanMode) -> Result<&'static EmbedderVm> {
 /// failure path is a warning, not an error. Sharing `private_cache_dir` keeps
 /// one owner-only cache root for the whole crate (the plugin `.cwasm` cache
 /// uses the same directory).
+#[cfg(feature = "compile-cache")]
 fn install_compile_cache(cfg: &mut Config) {
     let Some(dir) = crate::wasm_engine::private_cache_dir() else {
         ab_event!(
@@ -436,6 +440,9 @@ fn install_compile_cache(cfg: &mut Config) {
         ),
     }
 }
+
+#[cfg(not(feature = "compile-cache"))]
+fn install_compile_cache(_cfg: &mut Config) {}
 
 // ---- entropy source ---------------------------------------------------------
 

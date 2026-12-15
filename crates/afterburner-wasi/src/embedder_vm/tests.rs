@@ -535,13 +535,13 @@ fn env_var_forwarded_into_wasm_module() {
 /// Mirrors `deterministic_engine`'s flags one-for-one; if that profile changes,
 /// this must change with it (the test would otherwise compile a different
 /// module than production and stop guarding the real artifact).
+#[cfg(feature = "compile-cache")]
 fn engine_with_cache_dir(dir: &std::path::Path) -> Engine {
     let mut cfg = crate::wasm_engine::base_config();
     cfg.cranelift_opt_level(OptLevel::Speed)
         .cranelift_nan_canonicalization(true)
         .wasm_relaxed_simd(true)
         .relaxed_simd_deterministic(true)
-        .wasm_threads(false)
         .consume_fuel(true)
         .wasm_function_references(true)
         .wasm_gc(true)
@@ -558,6 +558,7 @@ fn engine_with_cache_dir(dir: &std::path::Path) -> Engine {
 /// fixed fuel budget, and return `(result, fuel_consumed)`. The fuel consumed
 /// is `budget - remaining`, so it is the exact instruction count the compiled
 /// code burned - the sharpest determinism signal we can read.
+#[cfg(feature = "compile-cache")]
 fn run_and_measure_fuel(engine: &Engine, wasm: &[u8], budget: u64) -> (i64, u64) {
     let module = Module::new(engine, wasm).expect("compile module");
     let mut linker: Linker<EmbedderState> = Linker::new(engine);
@@ -587,6 +588,7 @@ fn run_and_measure_fuel(engine: &Engine, wasm: &[u8], budget: u64) -> (i64, u64)
 /// the cache is keyed by module bytes + `Config` + wasmtime version, all
 /// identical here). If the cached code path differed in any observable way the
 /// result or the fuel count would diverge; we assert both match exactly.
+#[cfg(feature = "compile-cache")]
 #[test]
 fn compile_cache_is_determinism_neutral() {
     const FUEL: u64 = 1_000_000;
