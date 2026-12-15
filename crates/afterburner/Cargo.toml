@@ -138,7 +138,15 @@ node-compat = [
 # (`EmbedderVm::compile` / `register_precompiled`). Enabled in `wasm`,
 # `default`, and `bin`; stays off in `wasm-slim`, `afb-run-slim`, and `compile`.
 wat = ["afterburner-wasi?/wat"]
-wasm = ["wasm-slim", "node-compat", "wat"]
+# Opt-in Wasmtime on-disk compilation cache (`wasmtime/cache`). Enabled in
+# `wasm`, `default`, and `bin`; stays off in `wasm-slim`, `afb-run-slim`, and
+# `compile`.
+compile-cache = ["afterburner-wasi?/compile-cache"]
+# Opt-in parallel Cranelift compilation via `rayon`
+# (`wasmtime/parallel-compilation`). Enabled in `wasm`, `default`, and `bin`;
+# stays off in `wasm-slim`, `afb-run-slim`, and `compile`.
+parallel-compilation = ["afterburner-wasi?/parallel-compilation"]
+wasm = ["wasm-slim", "node-compat", "wat", "compile-cache", "parallel-compilation"]
 # Bake the Python core (exnref wasm + stdlib zip) into the binary; passes through
 # to afterburner-wasi. Needs `wasm-opt` + network at build time.
 embed-core = ["afterburner-wasi?/embed-core"]

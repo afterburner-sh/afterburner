@@ -365,13 +365,12 @@ fn shared_default_engine(metered: bool) -> Engine {
         .get_or_init(|| {
             let mut cfg = crate::wasm_engine::base_config();
             // Without `consume_fuel` tight nested loops stay near native
-            // speed; `wasm_threads(false)` matches `wasm_engine.rs` so shared
-            // memories cannot bypass `ResourceLimiter` and
+            // speed; wasmtime's `threads` feature is disabled at compile time
+            // so shared memories cannot bypass `ResourceLimiter` and
             // `memory.atomic.wait` cannot bypass epoch deadlines.
             cfg.epoch_interruption(true)
                 .consume_fuel(metered)
-                .cranelift_opt_level(wasmtime::OptLevel::Speed)
-                .wasm_threads(false);
+                .cranelift_opt_level(wasmtime::OptLevel::Speed);
             Engine::new(&cfg).expect("wasmtime engine with base config and epoch interruption")
         })
         .clone()

@@ -120,26 +120,30 @@ fn parallel_compilation_and_epoch_ticker_are_independently_attributable() {
 
     // ---- Phase 3: parallel_compilation on alone (ticker off) --------
     // Isolates rayon's contribution. Skipped on a single-core host,
-    // where rayon's global pool has no extra worker to spawn.
-    let available_parallelism = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    if available_parallelism > 1 {
-        let combustor = WasmCombustor::new(WasmConfig {
-            parallel_compilation: Some(true),
-            spawn_epoch_ticker: Some(false),
-            ..Default::default()
-        })
-        .unwrap();
-        combustor
-            .register_precompiled(FRESH_WAT.as_bytes(), "wasm32-wasip1")
+    // where rayon's global pool has no extra worker to spawn, and when
+    // compiled without the `parallel-compilation` Cargo feature.
+    #[cfg(feature = "parallel-compilation")]
+    {
+        let available_parallelism = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if available_parallelism > 1 {
+            let combustor = WasmCombustor::new(WasmConfig {
+                parallel_compilation: Some(true),
+                spawn_epoch_ticker: Some(false),
+                ..Default::default()
+            })
             .unwrap();
-        assert!(
-            thread_count() > baseline,
-            "parallel_compilation(true) must spawn at least one rayon worker thread on a \
-             {available_parallelism}-core host; before={baseline} after={}",
-            thread_count()
-        );
+            combustor
+                .register_precompiled(FRESH_WAT.as_bytes(), "wasm32-wasip1")
+                .unwrap();
+            assert!(
+                thread_count() > baseline,
+                "parallel_compilation(true) must spawn at least one rayon worker thread on a \
+                 {available_parallelism}-core host; before={baseline} after={}",
+                thread_count()
+            );
+        }
     }
 
     // ---- Phase 4: nested WebAssembly under timeout spawns no ticker --

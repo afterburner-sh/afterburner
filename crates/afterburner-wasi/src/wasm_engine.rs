@@ -1565,10 +1565,11 @@ fn base_metered_config(wasm_config: &WasmConfig) -> Config {
         .consume_fuel(true)
         .epoch_interruption(true)
         .memory_init_cow(true)
-        .cranelift_opt_level(OptLevel::Speed)
-        .parallel_compilation(wasm_config.parallel_compilation.unwrap_or(true))
-        .wasm_threads(false);
+        .cranelift_opt_level(OptLevel::Speed);
+    #[cfg(feature = "parallel-compilation")]
+    config.parallel_compilation(wasm_config.parallel_compilation.unwrap_or(true));
 
+    #[cfg(feature = "compile-cache")]
     if let Some(dir) = wasm_config.compile_cache_dir.as_deref() {
         let mut cache_config = wasmtime::CacheConfig::new();
         cache_config.with_directory(dir);
@@ -1584,6 +1585,8 @@ fn base_metered_config(wasm_config: &WasmConfig) -> Config {
             ),
         }
     }
+    #[cfg(not(feature = "compile-cache"))]
+    let _ = &wasm_config.compile_cache_dir;
 
     config
 }
@@ -1689,9 +1692,11 @@ fn build_nested_engines(wasm_config: &WasmConfig) -> Result<NestedEngines> {
         config
             .epoch_interruption(true)
             .consume_fuel(metered)
-            .cranelift_opt_level(OptLevel::Speed)
-            .parallel_compilation(wasm_config.parallel_compilation.unwrap_or(true))
-            .wasm_threads(false);
+            .cranelift_opt_level(OptLevel::Speed);
+        #[cfg(feature = "parallel-compilation")]
+        config.parallel_compilation(wasm_config.parallel_compilation.unwrap_or(true));
+        #[cfg(not(feature = "parallel-compilation"))]
+        let _ = wasm_config;
         Engine::new(&config)
             .map_err(|e| AfterburnerError::Engine(format!("nested engine init: {e}")))
     };

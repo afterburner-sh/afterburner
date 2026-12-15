@@ -15,11 +15,13 @@ description = "Afterburner WASM engine — Wasmtime + QuickJS sandbox"
 
 [features]
 # Default enables the full Node.js built-in host shims (`node:crypto`,
-# `node:dns`, `node:zlib`) and WAT text-format parsing (`wat`). Embedders that
-# only run sealed JS or precompiled binary WASI/Python/Ruby packages can
-# disable default features to omit the RustCrypto, hickory-resolver,
-# brotli/zstd/flate2 Node shims, and the `wat` parser.
-default = ["node-compat", "wat"]
+# `node:dns`, `node:zlib`), WAT text-format parsing (`wat`), Wasmtime's on-disk
+# compile cache (`compile-cache`), and rayon parallel Cranelift compilation
+# (`parallel-compilation`). Embedders that only run sealed JS or precompiled
+# binary WASI/Python/Ruby packages can disable default features to omit the
+# RustCrypto, hickory-resolver, brotli/zstd/flate2 Node shims, the `wat` parser,
+# `wasmtime-internal-cache`, and `rayon`.
+default = ["node-compat", "wat", "compile-cache", "parallel-compilation"]
 node-compat = ["node-crypto", "node-dns", "node-zlib"]
 node-crypto = ["afterburner-node-compat/crypto"]
 node-dns = ["afterburner-node-compat/dns"]
@@ -28,6 +30,14 @@ node-zlib = ["afterburner-node-compat/zlib"]
 # `register_precompiled`. On in `default` for API backwards compatibility; off
 # in slim embedder builds that only load binary `.wasm`.
 wat = ["wasmtime/wat"]
+# Wasmtime's on-disk compilation cache (`wasmtime::Cache`). On in `default` for
+# fast warm startups; off in slim embedder builds to omit `wasmtime-internal-cache`
+# (which pulls `toml`, `directories`, `base64 0.22`, and `zstd`).
+compile-cache = ["wasmtime/cache"]
+# Parallel Cranelift compilation via `rayon`. On in `default` for faster cold
+# compilation of large modules; off in slim embedder builds that compile
+# single-threaded and omit `rayon`.
+parallel-compilation = ["wasmtime/parallel-compilation"]
 # Embed the Python core (the exnref main wasm + the stdlib zip, ~10.6 MiB) into
 # the binary via `include_bytes!`, so basic Python runs OFFLINE with zero
 # download even on a cold `~/.burn`. The build script fetches + exnref-translates
