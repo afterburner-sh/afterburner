@@ -122,8 +122,12 @@ pub use manifold_codec::manifold_to_cli_args;
 pub use pool_reset::{FullResetReason, PoolReset};
 pub use wasm_engine::{ResidentBreakdown, WasmCombustor, WasmConfig};
 
-/// The Wizer-preinitialized Afterburner Javy plugin binary. Exposed for
-/// build-time tools that need to pass it to `javy build -C plugin=...`
-/// (e.g. `burn compile` for capability-bearing packages). The runtime
-/// uses this same binary via `include_bytes!` in `wasm_engine`.
-pub const AFTERBURNER_PLUGIN_BYTES: &[u8] = include_bytes!("../plugin/afterburner_plugin.wasm");
+/// The Wizer-preinitialized Afterburner Javy plugin binary. Shared by
+/// `wasm_engine` at runtime and by build-time tools that pass it to
+/// `javy build -C plugin=...` (e.g. `burn compile` for capability-bearing
+/// packages).
+///
+/// Kept as a `static` rather than a `const` so the 8.3 MiB blob is emitted
+/// once in `afterburner-wasi`'s `.rodata` / `__TEXT,__const` instead of
+/// being duplicated into every CGU or downstream crate that references it.
+pub static AFTERBURNER_PLUGIN_BYTES: &[u8] = include_bytes!("../plugin/afterburner_plugin.wasm");
